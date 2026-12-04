@@ -114,7 +114,7 @@ A model with no preference runs on GPU. On a cluster with both GPU and TPU
 nodes a worker whose setting is `tpu` runs on a TPU node and every other
 worker on a GPU node; the scheduler never places a worker on the other kind of
 node. TPU and GPU LoRA jobs on the same base model get separate shared
-runtimes (the TPU one is named `tpu-<base model>`), so they never share a
+runtimes (the TPU one is named `<base model>#tpu`), so they never share a
 trainer or a sampler. A preference that no node can serve is not refused at
 `create_model`: the Workload waits for placement, since the TPU pool may be
 scaled to zero or still provisioning.

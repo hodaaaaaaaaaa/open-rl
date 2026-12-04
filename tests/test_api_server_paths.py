@@ -643,13 +643,13 @@ class TrainerBackendTest(ApiServerTest):
 
     both = "openrl.trainer_accel_prefs=tpu", "openrl.sampler_accel_prefs=tpu"
     first, second, gpu = create(*both), create(*both), create()
-    self.assertEqual(self.active_set(first), "tpu-m-1")
-    self.assertEqual(self.active_set(second), "tpu-m-1")
+    self.assertEqual(self.active_set(first), "m#tpu-1")
+    self.assertEqual(self.active_set(second), "m#tpu-1")
     self.assertEqual(self.active_set(gpu), "m-1")
     # Only one role on TPU is its own runtime, so jobs share only workers on the same hardware.
-    self.assertEqual(self.active_set(create("openrl.trainer_accel_prefs=tpu")), "tpu-trainer-m-1")
-    self.assertEqual(self.active_set(create("openrl.sampler_accel_prefs=tpu")), "tpu-sampler-m-1")
-    self.assertRegex(self.active_set(create(*both, "openrl.trainer_backend=ghcr.io/org/trainer:1")), r"^tpu-image-[0-9a-f]{10}-m-1$")
+    self.assertEqual(self.active_set(create("openrl.trainer_accel_prefs=tpu")), "m#tpu-trainer-1")
+    self.assertEqual(self.active_set(create("openrl.sampler_accel_prefs=tpu")), "m#tpu-sampler-1")
+    self.assertRegex(self.active_set(create(*both, "openrl.trainer_backend=ghcr.io/org/trainer:1")), r"^image-[0-9a-f]{10}-m#tpu-1$")
 
   def test_a_local_worker_manager_refuses_a_trainer_image(self) -> None:
     with patch.object(api_server, "worker_manager", object.__new__(LocalWorkerManager)):

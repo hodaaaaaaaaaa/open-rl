@@ -98,17 +98,20 @@ class TrainingModelMetadata(BaseModel):
   def shared_runtime(self, slot: int) -> str:
     """The id of one of the shared LoRA runtimes for this job's base model and
     trainer backend. Slot 0 keeps the plain id."""
-    # A TPU runtime is its own; GPU keeps the bare id. When only one role runs on
-    # TPU the id names it, so jobs share only workers on the same hardware.
-    on_tpu = [role for role in ("trainer", "sampler") if self.accelerator_for(role) == "tpu"]
-    accel = "" if not on_tpu else "tpu-" if len(on_tpu) == 2 else f"tpu-{on_tpu[0]}-"
     if self.trainer_backend == "pytorch":
-      shared = f"{accel}{self.base_model}"
+      shared = self.base_model
     elif image := self.trainer_image():
       # An image ref is not label safe, so a hash of it keeps images apart.
-      shared = f"{accel}image-{hashlib.sha256(image.encode()).hexdigest()[:10]}-{self.base_model}"
+      shared = f"image-{hashlib.sha256(image.encode()).hexdigest()[:10]}-{self.base_model}"
     else:
-      shared = f"{accel}{self.trainer_backend}-{self.base_model}"
+      shared = f"{self.trainer_backend}-{self.base_model}"
+    # A TPU runtime is its own; GPU keeps the bare id. Putting the accelerator
+    # after `#` keeps it apart from any base-model name (which cannot carry `#`)
+    # and from `#slot<n>` suffixes.
+    on_tpu = [role for role in ("trainer", "sampler") if self.accelerator_for(role) == "tpu"]
+    if on_tpu:
+      tag = "tpu" if len(on_tpu) == 2 else f"tpu-{on_tpu[0]}"
+      shared = f"{shared}#{tag}"
     return shared if slot == 0 else f"{shared}#slot{slot}"
 
   def pool(self, model_id: str) -> str:

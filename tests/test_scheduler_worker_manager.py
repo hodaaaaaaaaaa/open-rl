@@ -217,10 +217,10 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
 
   def test_tpu_lora_workers_have_their_own_runtime(self) -> None:
     trainer, sampler = self.tpu_workloads()
-    owner = owner_id("tpu-Qwen/Qwen3-0.6B")
+    owner = owner_id("Qwen/Qwen3-0.6B#tpu")
     self.assertEqual(trainer["metadata"]["name"], f"lora-{owner}-0-trainer")
     self.assertEqual(sampler["spec"]["ownerID"], owner)
-    self.assertEqual(sampler["metadata"]["labels"]["app.kubernetes.io/instance"], pool_name("tpu-Qwen/Qwen3-0.6B"))
+    self.assertEqual(sampler["metadata"]["labels"]["app.kubernetes.io/instance"], pool_name("Qwen/Qwen3-0.6B#tpu"))
 
   def test_a_tpu_trainer_pod(self) -> None:
     trainer, _ = self.tpu_workloads()

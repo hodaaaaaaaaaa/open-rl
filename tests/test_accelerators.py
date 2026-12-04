@@ -24,6 +24,22 @@ class AcceleratorForTest(unittest.TestCase):
     meta = TrainingModelMetadata(base_model="m")
     self.assertEqual((meta.accelerator_for("trainer"), meta.accelerator_for("sampler")), ("gpu", "gpu"))
 
+  def test_tpu_runtime_ids_do_not_collide_with_gpu_base_models(self) -> None:
+    gpu_prefixed = TrainingModelMetadata(base_model="tpu-org/m")
+    tpu_both = TrainingModelMetadata(base_model="org/m", trainer_accel_prefs="tpu", sampler_accel_prefs="tpu")
+    gpu_trainer_prefixed = TrainingModelMetadata(base_model="tpu-trainer-org/m")
+    tpu_trainer = TrainingModelMetadata(base_model="org/m", trainer_accel_prefs="tpu")
+    gpu_sampler_prefixed = TrainingModelMetadata(base_model="tpu-sampler-org/m")
+    tpu_sampler = TrainingModelMetadata(base_model="org/m", sampler_accel_prefs="tpu")
+
+    self.assertEqual(gpu_prefixed.runtime("j1"), "tpu-org/m")
+    self.assertNotEqual(gpu_prefixed.runtime("j1"), tpu_both.runtime("j2"))
+    self.assertNotEqual(gpu_prefixed.pool("j1"), tpu_both.pool("j2"))
+    self.assertNotEqual(gpu_trainer_prefixed.runtime("j3"), tpu_trainer.runtime("j4"))
+    self.assertNotEqual(gpu_sampler_prefixed.runtime("j5"), tpu_sampler.runtime("j6"))
+    self.assertEqual(TrainingModelMetadata(base_model="org/m").shared_runtime(1), "org/m#slot1")
+    self.assertEqual(tpu_both.shared_runtime(1), "org/m#tpu#slot1")
+
 
 class CheckSupportedTest(unittest.TestCase):
   def test_gpu_takes_lora_and_full(self) -> None:
