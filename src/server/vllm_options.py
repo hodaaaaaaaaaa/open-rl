@@ -111,6 +111,11 @@ def sampler_precision_engine_kwargs(is_lora: bool) -> dict[str, Any]:
   )
 
 
+def tensor_parallel_size() -> int:
+  """Devices the engine splits the model over, one vLLM worker each. The API server sets it from openrl.sampler_device_count."""
+  return int(os.getenv("VLLM_TENSOR_PARALLEL_SIZE", "1"))
+
+
 def text_only_engine_kwargs() -> dict:
   """Stop vLLM reserving an encoder cache OpenRL can never use.
 
@@ -177,7 +182,8 @@ def sampler_batch_limits(device_memory_bytes: int | None = None) -> dict[str, in
   VLLM_MAX_NUM_SEQS / VLLM_MAX_NUM_BATCHED_TOKENS win; otherwise size by memory.
   """
   if device_memory_bytes is None:
-    device_memory_bytes = detected_device_memory_bytes()
+    # A tensor-parallel engine's KV cache spans all its devices.
+    device_memory_bytes = detected_device_memory_bytes() * tensor_parallel_size()
   gib = device_memory_bytes / 2**30
   if gib >= 60:
     seqs, tokens = 256, 16384
@@ -259,6 +265,8 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   args.update(sampler_batch_limits())
   args.update(logprobs_engine_kwargs())
   args.update(sampler_precision_engine_kwargs(is_lora))
+  if tensor_parallel_size() > 1:
+    args["tensor_parallel_size"] = tensor_parallel_size()
   if os.getenv("VLLM_ENFORCE_EAGER", "0") == "1":
     args["enforce_eager"] = True
   elif not on_tpu_platform():
