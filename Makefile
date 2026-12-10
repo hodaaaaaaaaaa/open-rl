@@ -142,8 +142,8 @@ build-images: require-gcp-project
 	DOCKER_BUILDKIT=1 docker build --build-arg OPEN_RL_VERSION=$(IMAGE_TAG) -t $(CLOUD_REGISTRY)/open-rl-api-server:$(IMAGE_TAG) -f src/server/Dockerfile.api_server .
 	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-client:$(IMAGE_TAG) -f src/server/Dockerfile.client .
 	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG) -f src/server/Dockerfile.tpu_sampler .
-	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG) -f src/server/Dockerfile.tpu .
-	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-torchtitan:$(IMAGE_TAG) -f src/server/Dockerfile.torchtitan .
+	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG) -f src/server/Dockerfile.tpu --target trainer .
+	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-torchtitan:$(IMAGE_TAG) -f src/server/Dockerfile.tpu --target torchtitan .
 
 push-images: require-gcp-project
 	docker push $(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG)
@@ -203,10 +203,10 @@ cloud-build-client: require-gcp-project
 	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-client,_DOCKERFILE=src/server/Dockerfile.client,_TAG=$(CLOUD_IMAGE_TAG) .
 
 cloud-build-tpu-trainer: require-gcp-project
-	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-trainer,_DOCKERFILE=src/server/Dockerfile.tpu,_TAG=$(CLOUD_IMAGE_TAG) .
+	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-trainer,_DOCKERFILE=src/server/Dockerfile.tpu,_TARGET=trainer,_TAG=$(CLOUD_IMAGE_TAG) .
 
 cloud-build-tpu-torchtitan: require-gcp-project
-	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-torchtitan,_DOCKERFILE=src/server/Dockerfile.torchtitan,_TAG=$(CLOUD_IMAGE_TAG) .
+	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-torchtitan,_DOCKERFILE=src/server/Dockerfile.tpu,_TARGET=torchtitan,_TAG=$(CLOUD_IMAGE_TAG) .
 
 cloud-build-tpu-sampler: require-gcp-project
 	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-sampler,_DOCKERFILE=src/server/Dockerfile.tpu_sampler,_TAG=$(CLOUD_IMAGE_TAG) .

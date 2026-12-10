@@ -1,6 +1,6 @@
 """Float32 CPU parity tests between Hugging Face Qwen3 and TorchTitan's Qwen3 + OpenRL's adapter/attention path.
 
-Runs during the `Dockerfile.torchtitan` image build (zero network downloads, synthetic tiny Qwen3 configs for both
+Runs during the `Dockerfile.tpu` (`--target torchtitan`) image build (zero network downloads, synthetic tiny Qwen3 configs for both
 tied and untied output heads) so every TorchTitan commit bump verifies:
 1. HF -> TorchTitan weight loading (`Qwen3StateDictAdapter.from_hf` + `FusedQKVLinear._merge_qkv_on_load`).
 2. Forward logits and backward gradient parity using `SplashAttention(..., original_module=RowAttention())` and
