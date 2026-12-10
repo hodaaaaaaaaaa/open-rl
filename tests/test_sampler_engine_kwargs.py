@@ -8,7 +8,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from server.vllm_options import DEFAULT_VLLM_MAX_LOGPROBS, engine_args, on_tpu_platform, prefetch_for_tensor_parallel
+from server.vllm_options import (
+  DEFAULT_VLLM_MAX_LOGPROBS,
+  LEGACY_WEIGHT_PATTERNS,
+  PREFETCH_IGNORE,
+  engine_args,
+  on_tpu_platform,
+  prefetch_for_tensor_parallel,
+)
 
 EXTENSION = "server.tpu_worker_extension.TPUWeightTransferExtension"
 
@@ -40,6 +47,9 @@ class TpuEngineArgsTest(unittest.TestCase):
   def test_prefetch_for_tensor_parallel_downloads_remote_models_only_when_tp_gt_1(self) -> None:
     fake_hub = types.ModuleType("huggingface_hub")
     fake_hub.snapshot_download = MagicMock()
+    api = MagicMock()
+    api.list_repo_files.return_value = ["config.json", "model.safetensors", "pytorch_model.bin", "tf_model.h5"]
+    fake_hub.HfApi = MagicMock(return_value=api)
     with patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
       with patch.dict(os.environ, {}, clear=True):
         prefetch_for_tensor_parallel("Qwen/Qwen3-8B")
@@ -51,7 +61,21 @@ class TpuEngineArgsTest(unittest.TestCase):
 
       with patch.dict(os.environ, {"VLLM_TENSOR_PARALLEL_SIZE": "4"}, clear=True):
         prefetch_for_tensor_parallel("Qwen/Qwen3-8B")
-      fake_hub.snapshot_download.assert_called_once_with("Qwen/Qwen3-8B")
+      fake_hub.snapshot_download.assert_called_once_with("Qwen/Qwen3-8B", ignore_patterns=[*PREFETCH_IGNORE, *LEGACY_WEIGHT_PATTERNS])
+
+      # A repo without top-level safetensors keeps legacy PyTorch weights while still skipping non-vLLM formats.
+      fake_hub.snapshot_download.reset_mock()
+      api.list_repo_files.return_value = ["config.json", "pytorch_model.bin", "original/model.safetensors"]
+      with patch.dict(os.environ, {"VLLM_TENSOR_PARALLEL_SIZE": "4"}, clear=True):
+        prefetch_for_tensor_parallel("legacy/model")
+      fake_hub.snapshot_download.assert_called_once_with("legacy/model", ignore_patterns=list(PREFETCH_IGNORE))
+
+      # Offline or failing repo listings fall back to the static ignore list without blocking snapshot_download.
+      fake_hub.snapshot_download.reset_mock()
+      api.list_repo_files.side_effect = OSError("offline")
+      with patch.dict(os.environ, {"VLLM_TENSOR_PARALLEL_SIZE": "4"}, clear=True):
+        prefetch_for_tensor_parallel("Qwen/Qwen3-8B")
+      fake_hub.snapshot_download.assert_called_once_with("Qwen/Qwen3-8B", ignore_patterns=list(PREFETCH_IGNORE))
 
   def test_other_samplers_keep_vllms_worker(self) -> None:
     for is_lora, on_tpu in ((False, False), (True, True), (True, False)):

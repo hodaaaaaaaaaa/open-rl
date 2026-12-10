@@ -116,12 +116,26 @@ def tensor_parallel_size() -> int:
   return int(os.getenv("VLLM_TENSOR_PARALLEL_SIZE", "1"))
 
 
+# Formats vLLM never loads, often bundled alongside safetensors on the Hub (e.g. Llama original/, TF/Flax/ONNX exports).
+PREFETCH_IGNORE = ("original/*", "onnx/*", "*.msgpack", "*.h5", "*.ot", "*.onnx", "*.onnx_data", "*.tflite", "*.gguf")
+LEGACY_WEIGHT_PATTERNS = ("*.bin", "*.pt", "*.pth")
+
+
 def prefetch_for_tensor_parallel(base_model: str) -> None:
   """Populate the HF cache once before vLLM spawns tensor-parallel workers so they do not race on shared cache lock files."""
-  if tensor_parallel_size() > 1 and not os.path.isdir(base_model):
-    from huggingface_hub import snapshot_download
+  if tensor_parallel_size() <= 1 or os.path.isdir(base_model):
+    return
+  from huggingface_hub import HfApi, snapshot_download
 
-    snapshot_download(base_model)
+  ignore = list(PREFETCH_IGNORE)
+  try:
+    files = HfApi().list_repo_files(base_model)
+  except Exception:
+    files = []
+  # Match vLLM's auto loader: skip legacy PyTorch weights once safetensors are present.
+  if any(path.endswith(".safetensors") and not path.startswith(("original/", "onnx/")) for path in files):
+    ignore.extend(LEGACY_WEIGHT_PATTERNS)
+  snapshot_download(base_model, ignore_patterns=ignore)
 
 
 def text_only_engine_kwargs() -> dict:

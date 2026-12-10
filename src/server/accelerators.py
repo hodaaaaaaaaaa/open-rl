@@ -30,7 +30,8 @@ def check_supported(
 ) -> None:
   """Refuse a model whose workers could land where they cannot run."""
   # Time slicing parks FFT workers with vLLM sleep mode and CPU offload, which TPU workers lack.
-  if fine_tuning_type == "full" and not exclusive and "tpu" in (trainer, sampler):
+  # Multi-device workers are always exclusive and never time-sliced.
+  if fine_tuning_type == "full" and not exclusive and trainer_device_count == 1 and sampler_device_count == 1 and "tpu" in (trainer, sampler):
     raise ValueError("Full fine-tuning on TPU needs openrl.exclusive=true")
   # A job's own trainer image may run on TPU if it carries torch_tpu.
   if trainer_backend == "automodel" and trainer == "tpu":

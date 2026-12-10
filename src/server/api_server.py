@@ -642,12 +642,13 @@ async def _extract_and_persist_model_metadata(
     worker_manager is None or isinstance(worker_manager, LocalWorkerManager)
   ):
     raise ValueError("TPU workers need a server that launches workers as pods")
+  effective_exclusive = settings.exclusive or settings.trainer_device_count > 1 or settings.sampler_device_count > 1
   check_supported(
     fine_tuning_type,
     settings.trainer_backend,
     settings.trainer_accel_prefs,
     settings.sampler_accel_prefs,
-    settings.exclusive,
+    effective_exclusive,
     settings.trainer_device_count,
     settings.sampler_device_count,
   )
@@ -671,8 +672,8 @@ async def _extract_and_persist_model_metadata(
   weight_sync_cfg = WeightSyncConfig(strategy=weight_sync)
   if fine_tuning_type == "full" and settings.trainer_accel_prefs == "tpu" and settings.fft_cpu_offload:
     raise ValueError("openrl.fft_cpu_offload=true is not supported on a TPU trainer")
-  # Nothing parks an exclusive trainer, so it stays on the GPU.
-  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not settings.exclusive
+  # Nothing parks an exclusive or multi-device trainer, so it stays on the GPU.
+  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not effective_exclusive
   full_config = FFTConfig(seed=settings.fft_seed, cpu_offload=cpu_offload, weight_sync_strategy=weight_sync_cfg.strategy).model_dump()
   model_id = model_id or str(uuid.uuid4())
   meta_obj = TrainingModelMetadata(
