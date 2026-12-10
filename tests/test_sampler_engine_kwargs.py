@@ -2,12 +2,13 @@
 
 import os
 import sys
+import tempfile
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from server.vllm_options import DEFAULT_VLLM_MAX_LOGPROBS, engine_args, on_tpu_platform
+from server.vllm_options import DEFAULT_VLLM_MAX_LOGPROBS, engine_args, on_tpu_platform, prefetch_for_tensor_parallel
 
 EXTENSION = "server.tpu_worker_extension.TPUWeightTransferExtension"
 
@@ -35,6 +36,22 @@ class TpuEngineArgsTest(unittest.TestCase):
     self.assertEqual(tp["tensor_parallel_size"], 4)
     self.assertEqual((tp["max_num_seqs"], tp["max_num_batched_tokens"]), (256, 16384))
     self.assertNotIn("tensor_parallel_size", args(False, on_tpu=True))
+
+  def test_prefetch_for_tensor_parallel_downloads_remote_models_only_when_tp_gt_1(self) -> None:
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.snapshot_download = MagicMock()
+    with patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+      with patch.dict(os.environ, {}, clear=True):
+        prefetch_for_tensor_parallel("Qwen/Qwen3-8B")
+      fake_hub.snapshot_download.assert_not_called()
+
+      with patch.dict(os.environ, {"VLLM_TENSOR_PARALLEL_SIZE": "4"}, clear=True), tempfile.TemporaryDirectory() as local_dir:
+        prefetch_for_tensor_parallel(local_dir)
+      fake_hub.snapshot_download.assert_not_called()
+
+      with patch.dict(os.environ, {"VLLM_TENSOR_PARALLEL_SIZE": "4"}, clear=True):
+        prefetch_for_tensor_parallel("Qwen/Qwen3-8B")
+      fake_hub.snapshot_download.assert_called_once_with("Qwen/Qwen3-8B")
 
   def test_other_samplers_keep_vllms_worker(self) -> None:
     for is_lora, on_tpu in ((False, False), (True, True), (True, False)):

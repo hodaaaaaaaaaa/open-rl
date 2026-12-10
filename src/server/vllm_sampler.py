@@ -21,7 +21,7 @@ from server.lora_snapshots import snapshot_root
 from server.sampling_dispatcher import Dispatcher, RevisionUnloadable, delta_applies, failed, redis_client
 from server.sampling_store import TOPK_MASK_LOGPROB, SamplingStore, pack_topk_arrays
 from server.telemetry import gpu_turn, serving, set_phase
-from server.vllm_options import engine_args, sample_params, sample_result
+from server.vllm_options import engine_args, prefetch_for_tensor_parallel, sample_params, sample_result
 
 logger = logging.getLogger(__name__)
 
@@ -362,11 +362,7 @@ def make_engine(sleep_mode: bool, is_lora: bool) -> Any:
   # inherits this. Operators can set the variable to 0 to opt back in.
   os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
   args = engine_args(is_lora, sleep_mode=sleep_mode)
-  # Each tensor-parallel worker fetches the model itself, and together they race on the lock files of a shared cache.
-  if args.get("tensor_parallel_size", 1) > 1 and not os.path.isdir(os.environ["BASE_MODEL"]):
-    from huggingface_hub import snapshot_download
-
-    snapshot_download(os.environ["BASE_MODEL"])
+  prefetch_for_tensor_parallel(os.environ["BASE_MODEL"])
   if transfer := args.get("weight_transfer_config"):
     args["weight_transfer_config"] = WeightTransferConfig(**transfer)
   return AsyncLLMEngine.from_engine_args(AsyncEngineArgs(model=os.environ["BASE_MODEL"], **args))

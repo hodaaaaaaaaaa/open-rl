@@ -116,6 +116,14 @@ def tensor_parallel_size() -> int:
   return int(os.getenv("VLLM_TENSOR_PARALLEL_SIZE", "1"))
 
 
+def prefetch_for_tensor_parallel(base_model: str) -> None:
+  """Populate the HF cache once before vLLM spawns tensor-parallel workers so they do not race on shared cache lock files."""
+  if tensor_parallel_size() > 1 and not os.path.isdir(base_model):
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(base_model)
+
+
 def text_only_engine_kwargs() -> dict:
   """Stop vLLM reserving an encoder cache OpenRL can never use.
 
