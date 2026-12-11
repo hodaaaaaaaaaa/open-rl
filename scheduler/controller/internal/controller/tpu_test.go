@@ -221,11 +221,11 @@ func TestTPUWorkerRequestsTheWholeNode(t *testing.T) {
 }
 
 // The chip count and the selector are the chosen node's own, whatever its
-// shape: a one-chip v7 node is requested as one chip.
+// shape: a one-chip v7x node (2x96Gi TensorCores) is requested as one chip.
 func TestTPUWorkerRequestMatchesTheNodeShape(t *testing.T) {
 	objects := append(tpuNode("tpu-a", "tpu-v6e-slice"), tpuNodeOf("tpu-b", "tpu7x", "1x1x1", 1)...)
 	big := tpuWorker("t", "model-a")
-	big.Spec.Accelerator.Memory = resource.MustParse("100Gi")
+	big.Spec.Accelerator.Memory = resource.MustParse("64Gi")
 	r := newReconciler(t, append(objects, big)...)
 
 	runReconcile(t, r, "t")
@@ -478,5 +478,162 @@ func TestTPUTopologyChips(t *testing.T) {
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("tpuTopologyChips(%q) = (%d, %v), want (%d, %v)", tc.topology, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// Dual-core TPU v7x nodes expose two logical 96Gi TensorCores per physical
+// chip:
+//   - a 4-chip 2x2x1 node matches Devices=8 and requests 4 physical chips;
+//     Devices=4 does not match.
+//   - a 1-chip 1x1x1 node matches Devices=2 (and single-device <= 96Gi) and
+//     requests 1 physical chip; single-device > 96Gi stays Pending.
+//   - a multi-host 2x2x2 slice on 4-chip hosts is still skipped based on
+//     physical chip count.
+func TestTPU7xDualCoreScheduling(t *testing.T) {
+	multiWorker := func(name string, devices int32, mem string) *openrlv1alpha1.Workload {
+		w := tpuWorker(name, "model-v7x")
+		w.Spec.Accelerator.Mode = openrlv1alpha1.AcceleratorModeMultiDevice
+		w.Spec.Accelerator.Devices = devices
+		w.Spec.Accelerator.Memory = resource.MustParse(mem)
+		return w
+	}
+
+	// 4-chip single-host (8 TensorCores) + multi-host 2x2x2 (skipped)
+	nodes := append(
+		tpuNodeOf("tpu-v7x-4t", "tpu7x", "2x2x1", 4),
+		tpuNodeOf("tpu-v7x-mh", "tpu7x", "2x2x2", 4)...,
+	)
+	r := newReconciler(t, append(nodes, multiWorker("mc8", 8, "35Gi"), multiWorker("mc4", 4, "35Gi"))...)
+	runReconcile(t, r, "mc8")
+	runReconcile(t, r, "mc4")
+
+	pod8 := getPod(t, r, "orw-mc8")
+	if pod8 == nil {
+		t.Fatal("mc8 did not create a pod on the 4-chip (8-TensorCore) tpu7x node")
+	}
+	want4t := map[string]string{NodeLabelTPUAccelerator: "tpu7x", NodeLabelTPUTopology: "2x2x1"}
+	if got := tpuChips(t, pod8); got != 4 || !maps.Equal(pod8.Spec.NodeSelector, want4t) {
+		t.Errorf("mc8 pod requests %d chips on %v, want 4 on %v", got, pod8.Spec.NodeSelector, want4t)
+	}
+	if pod4 := getPod(t, r, "orw-mc4"); pod4 != nil {
+		t.Errorf("mc4 unexpectedly created a pod on an 8-TensorCore tpu7x node: %+v", pod4.Spec.NodeSelector)
+	}
+	if status := getWorker(t, r, "mc4").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "96Gi x 8") {
+		t.Errorf("mc4 status = %+v, want Pending naming 96Gi x 8 tpu7x pool", status)
+	}
+
+	// 1-chip single-host (2 TensorCores): Devices=2 fits (requests 1 chip),
+	// while a single-device worker asking for 100Gi (> 96Gi per core) waits.
+	tooBig := tpuWorker("single-100gi", "model-v7x")
+	tooBig.Spec.Accelerator.Memory = resource.MustParse("100Gi")
+	r1 := newReconciler(t, append(tpuNodeOf("tpu-v7x-1t", "tpu7x", "1x1x1", 1), multiWorker("mc2", 2, "64Gi"), tooBig)...)
+	runReconcile(t, r1, "mc2")
+	runReconcile(t, r1, "single-100gi")
+
+	pod2 := getPod(t, r1, "orw-mc2")
+	if pod2 == nil {
+		t.Fatal("mc2 did not create a pod on the 1-chip (2-TensorCore) tpu7x node")
+	}
+	want1t := map[string]string{NodeLabelTPUAccelerator: "tpu7x", NodeLabelTPUTopology: "1x1x1"}
+	if got := tpuChips(t, pod2); got != 1 || !maps.Equal(pod2.Spec.NodeSelector, want1t) {
+		t.Errorf("mc2 pod requests %d chips on %v, want 1 on %v", got, pod2.Spec.NodeSelector, want1t)
+	}
+	if podBig := getPod(t, r1, "orw-single-100gi"); podBig != nil {
+		t.Errorf("single-100gi unexpectedly created a pod on a 96Gi/core tpu7x node: %+v", podBig.Spec.NodeSelector)
+	}
+	if status := getWorker(t, r1, "single-100gi").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "96Gi x 2") {
+		t.Errorf("single-100gi status = %+v, want Pending naming 96Gi x 2 tpu7x pool", status)
+	}
+}
+
+// Whole-node TPU pods without an explicit memory limit get their container
+// memory limit derived from the chosen TPU shape's available host memory
+// (allocatable minus foreign pods), while explicit template limits and nodes
+// without reported allocatable memory are respected.
+func TestTPUWorkerMemoryLimitDerivedFromNodeShape(t *testing.T) {
+	foreignPod := func(name, nodeName, mem string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kube-system"},
+			Spec: corev1.PodSpec{
+				NodeName: nodeName,
+				Containers: []corev1.Container{{
+					Name: "agent",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(mem)},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+
+	// Two identical 700Gi TPU nodes: tpu-a has 100Gi reserved by a foreign pod,
+	// tpu-b has 10Gi reserved. tpuShape should prefer tpu-b (690Gi available)
+	// and derive a 690Gi memory limit while preserving the 40Gi request.
+	w := tpuWorker("t-auto", "model-a")
+	w.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("40Gi"),
+	}
+	objs := append(tpuNode("tpu-a", "tpu-v6e-slice"), tpuNode("tpu-b", "tpu-v6e-slice")...)
+	objs = append(objs, foreignPod("sys-a", "tpu-a", "100Gi"), foreignPod("sys-b", "tpu-b", "10Gi"), w)
+	r := newReconciler(t, objs...)
+	runReconcile(t, r, "t-auto")
+
+	pod := getPod(t, r, "orw-t-auto")
+	if pod == nil {
+		t.Fatal("t-auto did not create a pod")
+	}
+	res := pod.Spec.Containers[0].Resources
+	wantReq := resource.MustParse("40Gi")
+	wantLim := resource.MustParse("690Gi")
+	if !res.Requests[corev1.ResourceMemory].Equal(wantReq) {
+		t.Errorf("memory request = %s, want %s", res.Requests.Memory().String(), wantReq.String())
+	}
+	if !res.Limits[corev1.ResourceMemory].Equal(wantLim) {
+		t.Errorf("memory limit = %s, want %s", res.Limits.Memory().String(), wantLim.String())
+	}
+
+	// An explicit memory limit on the Workload template is preserved untouched.
+	wExplicit := tpuWorker("t-explicit", "model-b")
+	wExplicit.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("40Gi")},
+		Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Gi")},
+	}
+	if err := r.Create(context.Background(), wExplicit); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, "t-explicit")
+	podExplicit := getPod(t, r, "orw-t-explicit")
+	if podExplicit == nil {
+		t.Fatal("t-explicit did not create a pod")
+	}
+	wantExplicit := resource.MustParse("128Gi")
+	if got := podExplicit.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory]; !got.Equal(wantExplicit) {
+		t.Errorf("explicit memory limit = %s, want %s", got.String(), wantExplicit.String())
+	}
+
+	// A node reporting no allocatable memory leaves memory limits unset.
+	noMemNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "tpu-nomem", Labels: map[string]string{
+			NodeLabelEnabled:        "true",
+			NodeLabelTPUAccelerator: "tpu-v6e-slice",
+			NodeLabelTPUTopology:    "2x2",
+		}},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			TPUResource: *resource.NewQuantity(4, resource.DecimalSI),
+		}},
+	}
+	wNoMem := tpuWorker("t-nomem", "model-c")
+	wNoMem.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("40Gi"),
+	}
+	rNoMem := newReconciler(t, noMemNode, wNoMem)
+	runReconcile(t, rNoMem, "t-nomem")
+	podNoMem := getPod(t, rNoMem, "orw-t-nomem")
+	if podNoMem == nil {
+		t.Fatal("t-nomem did not create a pod")
+	}
+	if _, hasLimit := podNoMem.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory]; hasLimit {
+		t.Errorf("memory limit set on node without allocatable memory: %s", podNoMem.Spec.Containers[0].Resources.Limits.Memory().String())
 	}
 }

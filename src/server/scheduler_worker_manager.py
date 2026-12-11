@@ -137,7 +137,7 @@ def describe_worker(model_id: str, role: str) -> Worker:
   accelerator = meta.accelerator_for(role)
   devices = meta.trainer_device_count if role == "trainer" else meta.sampler_device_count
   shards = meta.trainer_shards() if role == "trainer" else devices
-  size = footprint(base_model, meta.fine_tuning_type, role, accelerator, devices=devices, shards=shards)
+  size = footprint(base_model, meta.fine_tuning_type, role, accelerator, devices=devices, shards=shards, master_dtype=meta.master_dtype)
   return Worker(role, runtime, base_model, is_lora, exclusive, meta, size, pod_spec(accelerator, role), devices, pool=pool)
 
 

@@ -16,8 +16,8 @@ DEFAULT_VLLM_MAX_LOGPROBS = DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS + 1
 TPU_FP8_QUANTIZATION = "fp8"
 
 # Every setting the sampler engine reads from the environment. The API server passes each one to sampler pods, so an
-# engine in the sampler's process and a vllm serve replica see the same values. VLLM_ARCHITECTURE_OVERRIDE and
-# OPEN_RL_SAMPLER_DTYPE depend on the model, so worker_env sets them for each pod instead.
+# engine in the sampler's process and a vllm serve replica see the same values. VLLM_ARCHITECTURE_OVERRIDE,
+# OPEN_RL_SAMPLER_DTYPE, and OPEN_RL_FP8_LM_HEAD depend on the model/accelerator, so worker_env sets them per pod.
 ENGINE_ENV = (
   "VLLM_GPU_MEMORY_UTILIZATION",
   "VLLM_MAX_MODEL_LEN",
@@ -73,39 +73,41 @@ def logprobs_engine_kwargs() -> dict[str, Any]:
   return kwargs
 
 
-def sampler_precision_engine_kwargs(is_lora: bool) -> dict[str, Any]:
-  """Return vLLM engine kwargs for ``OPEN_RL_SAMPLER_DTYPE``.
+def sampler_precision_engine_kwargs(is_lora: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+  """Return ``(engine_kwargs, hf_overrides)`` for ``OPEN_RL_SAMPLER_DTYPE``.
 
   - ``float32``: full FP32 weights, activations, and KV cache.
   - ``bfloat16``: BF16 weights, activations, and KV cache.
   - ``fp8``: on TPU, vLLM-TPU's online FP8 (``quantization="fp8"``,
-    ``kv_cache_dtype="auto"``): per-output-channel W8 (``float8_e4m3fn``) +
-    dynamic per-token A8 linear layers, with BF16 KV cache, norms, embedding,
-    and ``lm_head``. On GPU, resolves to blockwise FP8 (``fp8_per_block``).
+    ``kv_cache_dtype="auto"``) with no ``hf_overrides``: per-output-channel W8
+    (``float8_e4m3fn``) + dynamic per-token A8 linear layers, with BF16 KV
+    cache, norms, embedding, and ``lm_head``. On GPU, resolves to 128x128
+    blockwise W8 + 1x128 groupwise A8 FP8 (``quantization="fp8_per_block"``,
+    ``kv_cache_dtype="auto"``, ``hf_overrides={"head_dtype": "float32"}``).
   - ``fp8_per_block`` / ``fp8_per_tensor``: GPU-only FP8 modes; rejected on
     TPU with an error pointing to ``fp8``.
   """
   sampler_dtype = (os.getenv("OPEN_RL_SAMPLER_DTYPE") or "").strip().lower()
   if not sampler_dtype:
-    return {}
+    return {}, {}
   if is_lora and sampler_dtype != "bfloat16":
     raise ValueError(f"A LoRA sampler runs in bfloat16 only (vLLM's LoRA kernels), not {sampler_dtype}")
   if sampler_dtype == "float32":
-    return {"dtype": "float32"}
+    return {"dtype": "float32"}, {}
   if sampler_dtype == "bfloat16":
-    return {"dtype": "bfloat16"}
+    return {"dtype": "bfloat16"}, {}
   if sampler_dtype in ("fp8_per_block", "fp8_per_tensor"):
     if on_tpu_platform():
       raise ValueError(
         f"OPEN_RL_SAMPLER_DTYPE={sampler_dtype} is GPU-only and not supported on the TPU platform; use OPEN_RL_SAMPLER_DTYPE=fp8 on TPU"
       )
     if sampler_dtype == "fp8_per_tensor":
-      return {"dtype": "bfloat16", "quantization": "fp8_per_tensor", "kv_cache_dtype": "fp8"}
-    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}
+      return {"dtype": "bfloat16", "quantization": "fp8_per_tensor", "kv_cache_dtype": "fp8"}, {}
+    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, {"head_dtype": "float32"}
   if sampler_dtype == "fp8":
     if on_tpu_platform():
-      return {"dtype": "bfloat16", "quantization": TPU_FP8_QUANTIZATION, "kv_cache_dtype": "auto"}
-    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}
+      return {"dtype": "bfloat16", "quantization": TPU_FP8_QUANTIZATION, "kv_cache_dtype": "auto"}, {}
+    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, {"head_dtype": "float32"}
   raise ValueError(
     f"OPEN_RL_SAMPLER_DTYPE must be float32, bfloat16, fp8, fp8_per_block, or fp8_per_tensor on a sampler worker, got {sampler_dtype!r}"
   )
@@ -286,7 +288,8 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   args["gpu_memory_utilization"] = gpu_memory_utilization()
   args.update(sampler_batch_limits())
   args.update(logprobs_engine_kwargs())
-  args.update(sampler_precision_engine_kwargs(is_lora))
+  precision_kwargs, precision_hf_overrides = sampler_precision_engine_kwargs(is_lora)
+  args.update(precision_kwargs)
   if tensor_parallel_size() > 1:
     args["tensor_parallel_size"] = tensor_parallel_size()
   if os.getenv("VLLM_ENFORCE_EAGER", "0") == "1":
@@ -294,8 +297,12 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   elif not on_tpu_platform():
     args["compilation_config"] = {"cudagraph_capture_sizes": cudagraph_capture_sizes(args["max_num_seqs"])}
   args.update(text_only_engine_kwargs())
+  hf_overrides: dict[str, Any] = {}
   if architecture := os.getenv("VLLM_ARCHITECTURE_OVERRIDE"):
-    args["hf_overrides"] = {"architectures": [architecture]}
+    hf_overrides["architectures"] = [architecture]
+  hf_overrides.update(precision_hf_overrides)
+  if hf_overrides:
+    args["hf_overrides"] = hf_overrides
   if is_lora:
     args.update(enable_lora=True, max_loras=int(os.getenv("VLLM_MAX_LORAS", "8")), max_lora_rank=int(os.getenv("VLLM_MAX_LORA_RANK", "64")))
   else:

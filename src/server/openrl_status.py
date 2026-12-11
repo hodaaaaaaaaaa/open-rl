@@ -91,6 +91,7 @@ def settings_of(meta: TrainingModelMetadata) -> dict[str, Any]:
     "openrl.sampler_device_count": meta.sampler_device_count,
     "openrl.trainer_cp": meta.trainer_cp,
     "openrl.recipe": meta.recipe,
+    "openrl.master_dtype": meta.master_dtype,
   }
 
 

@@ -237,8 +237,9 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     # Stays in Dockerfile.tpu so OPEN_RL_TPU_WORKER_ENV_CONFIGMAP (envFrom) can override it.
     self.assertNotIn("TORCH_TPU_DEFER_AND_FUSE", env)
     self.assertEqual(container["resources"], fp.resources)
+    self.assertNotIn("limits", container["resources"])
     self.assertEqual(template_spec["tolerations"], [{"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}])
-    self.assertIn({"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}, template_spec["volumes"])
+    self.assertIn({"name": "dshm", "emptyDir": {"medium": "Memory"}}, template_spec["volumes"])
     self.assertIn({"name": "dshm", "mountPath": "/dev/shm"}, container["volumeMounts"])
     self.assertIn({"name": "shared-storage", "mountPath": "/mnt/shared"}, container["volumeMounts"])
     self.assertNotIn("envFrom", container)
@@ -256,8 +257,9 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     # OPEN_RL_DEVICE picks the trainer's device; the sampler image carries vLLM for TPU.
     self.assertNotIn("OPEN_RL_DEVICE", env)
     self.assertEqual(container["resources"], fp.resources)
+    self.assertNotIn("limits", container["resources"])
     self.assertEqual(template_spec["tolerations"], [{"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}])
-    self.assertIn({"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}, template_spec["volumes"])
+    self.assertIn({"name": "dshm", "emptyDir": {"medium": "Memory"}}, template_spec["volumes"])
     self.assertIn({"name": "dshm", "mountPath": "/dev/shm"}, container["volumeMounts"])
     self.assertIn({"name": "shared-storage", "mountPath": "/mnt/shared"}, container["volumeMounts"])
 

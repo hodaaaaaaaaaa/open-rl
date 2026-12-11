@@ -474,7 +474,7 @@ class FineTuningSettingsTest(ApiServerTest):
     meta = self.metadata(self.post("create_model", {"base_model": "m", "session_id": session_id}).json()["request_id"])
     self.assertEqual(meta["fine_tuning_type"], "full")
     self.assertEqual(meta["weight_sync_config"]["strategy"], "full")
-    self.assertEqual(meta["full_config"], {"seed": None, "cpu_offload": False, "weight_sync_strategy": "full"})
+    self.assertEqual(meta["full_config"], {"seed": None, "cpu_offload": False, "weight_sync_strategy": "full", "master_dtype": None})
 
   def test_the_client_log_id_tag_lands_on_the_model(self) -> None:
     session_id = self.post("create_session", {"tags": ["openrl.client_log_id=gsm8k-7"]}).json()["session_id"]
@@ -901,6 +901,35 @@ class TrainerBackendTest(ApiServerTest):
       shared = self.post("create_model", {"base_model": "Qwen/Qwen3-8B", "user_metadata": {"openrl.fine_tuning_type": "full"}})
       self.assertEqual(shared.status_code, 200, shared.text)
       self.assertTrue(self.metadata(shared.json()["request_id"])["full_config"]["cpu_offload"])
+
+  def test_sampler_dtype_validation_on_create_model(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
+      for mode in ("bfloat16", "float32", "fp8", "fp8_per_block", "fp8_per_tensor"):
+        with self.subTest(mode=mode):
+          resp = self.post(
+            "create_model",
+            {"base_model": "m", "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.sampler_dtype": mode}},
+          )
+          self.assertEqual(resp.status_code, 200, resp.text)
+          meta = self.metadata(resp.json()["request_id"])
+          self.assertEqual(meta["sampler_dtype"], mode)
+          self.assertEqual(meta["weight_sync_config"]["strategy"], "delta")
+
+      for legacy in ("fp8_naive", "fp8_rlsafe", "bf16_fp8_mix", "fp8_tpu"):
+        with self.subTest(legacy=legacy):
+          resp = self.post(
+            "create_model",
+            {"base_model": "m", "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.sampler_dtype": legacy}},
+          )
+          self.assertEqual(resp.status_code, 400)
+
+    lora_bf16 = self.post("create_model", {"base_model": "m", "user_metadata": {"openrl.sampler_dtype": "bfloat16"}})
+    self.assertEqual(lora_bf16.status_code, 200, lora_bf16.text)
+    self.assertEqual(self.metadata(lora_bf16.json()["request_id"])["sampler_dtype"], "bfloat16")
+
+    lora_fp8 = self.post("create_model", {"base_model": "m", "user_metadata": {"openrl.sampler_dtype": "fp8"}})
+    self.assertEqual(lora_fp8.status_code, 400)
+    self.assertIn("LoRA", lora_fp8.json()["error"])
 
 
 if __name__ == "__main__":

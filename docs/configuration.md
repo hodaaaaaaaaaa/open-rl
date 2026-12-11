@@ -75,7 +75,11 @@ REDIS_URL=redis://127.0.0.1:6379/0 VLLM_ARCHITECTURE_OVERRIDE=Gemma4ForCausalLM 
 For per-job multi-GPU settings (`openrl.trainer_backend`,
 `openrl.trainer_device_count`, `openrl.trainer_cp`, `openrl.sampler_replicas`,
 and `openrl.exclusive`) and their restrictions, see
-[Multi-GPU Training and Sampling](multi-gpu.md).
+[Multi-GPU Training and Sampling](multi-gpu.md). For opt-in FP32 master
+weights in full fine-tuning (`openrl.master_dtype=float32`, default `bfloat16`)
+and accelerator-scoped FFT host-memory overrides
+(`OPEN_RL_FFT_TRAINER_GPU_HOST_MEMORY` / `OPEN_RL_FFT_TRAINER_TPU_HOST_MEMORY`),
+see [FP32 Master Weights for FFT](fft-master-weights.md).
 
 For local FFT subprocess mode, start `python -m accel_timeslicer.serve` before the
 workers run. The local launcher tags each worker with a time-slice job id and

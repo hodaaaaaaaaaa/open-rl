@@ -77,7 +77,10 @@ class FootprintTest(unittest.TestCase):
       fp = footprint(model, "lora", role, accelerator="tpu")
       self.assertGreater(fp.host_request_bytes, peak * GIB, f"{model} {role} {fp}")
       self.assertLessEqual(fp.host_request_bytes, 3 * peak * GIB, f"{model} {role} {fp}")
-      self.assertEqual(fp.host_limit_bytes, fp.host_request_bytes)
+      # Whole-node TPU pods omit a tight estimator limit; the scheduler caps
+      # them from the chosen node shape's available host memory.
+      self.assertIsNone(fp.host_limit_bytes)
+      self.assertEqual(set(fp.resources), {"requests"})
 
   def test_tpu_keeps_the_gpu_device_figure(self) -> None:
     for role in ("trainer", "sampler"):
@@ -89,10 +92,13 @@ class FootprintTest(unittest.TestCase):
       self.assertEqual(footprint("Qwen/Qwen3-0.6B", "lora", role), footprint("Qwen/Qwen3-0.6B", "lora", role, accelerator="gpu"))
 
   def test_resources_render_as_whole_gib(self) -> None:
-    fp = footprint("Qwen/Qwen2.5-0.5B", "lora", "trainer")
-    self.assertRegex(fp.accelerator, r"^\d+Gi$")
-    self.assertEqual(set(fp.resources), {"requests", "limits"})
-    self.assertRegex(fp.resources["limits"]["memory"], r"^\d+Gi$")
+    gpu = footprint("Qwen/Qwen2.5-0.5B", "lora", "trainer")
+    self.assertRegex(gpu.accelerator, r"^\d+Gi$")
+    self.assertEqual(set(gpu.resources), {"requests", "limits"})
+    self.assertRegex(gpu.resources["limits"]["memory"], r"^\d+Gi$")
+    tpu = footprint("Qwen/Qwen2.5-0.5B", "lora", "trainer", accelerator="tpu")
+    self.assertEqual(set(tpu.resources), {"requests"})
+    self.assertRegex(tpu.resources["requests"]["memory"], r"^\d+Gi$")
 
   def test_effective_size_names_are_sized_by_their_raw_weights(self) -> None:
     # gemma-4-e2b names an effective 2B but holds ~5B raw weights.

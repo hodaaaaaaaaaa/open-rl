@@ -9,7 +9,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from server.accelerators import Accelerator
 from server.store import StateStore
-from training.types import TRAINER_BACKENDS, FFTConfig, FineTuningType, LoraConfig, SamplerDtype
+from training.types import TRAINER_BACKENDS, Dtype, FFTConfig, FineTuningType, LoraConfig, SamplerDtype
 
 K8S_NAME = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
@@ -56,6 +56,7 @@ class TrainingModelMetadata(BaseModel):
   sampler_device_count: int = 1
   trainer_cp: int = 1
   sampler_dtype: SamplerDtype | None = None
+  master_dtype: Dtype | None = None
   recipe: Literal["rl", "sft"] | None = None
   client_log_id: str | None = None
   # Which of the base model's shared LoRA runtimes serves this job. The API

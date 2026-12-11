@@ -79,21 +79,32 @@ class ServeArgsTest(unittest.TestCase):
     args = serve_args("org/m", is_lora=False)
     self.assertEqual(args[:3], ["org/m", "--port", "23501"])
 
+  def test_fp8_precision_merges_with_architecture_override(self) -> None:
+    env = {"OPEN_RL_SAMPLER_DTYPE": "fp8", "VLLM_ARCHITECTURE_OVERRIDE": "Gemma4ForCausalLM"}
+    with patch.dict(os.environ, env, clear=True), patch("server.vllm_options.on_tpu_platform", return_value=False):
+      kwargs, overrides = sampler_precision_engine_kwargs(is_lora=False)
+      self.assertEqual(kwargs, {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"})
+      self.assertEqual(overrides, {"head_dtype": "float32"})
+      args = engine_args(is_lora=False)
+      self.assertEqual(args["hf_overrides"], {"architectures": ["Gemma4ForCausalLM"], "head_dtype": "float32"})
+
 
 class TpuFp8SamplerOptionsTest(unittest.TestCase):
   def test_tpu_fp8_engine_args_and_serve_flags(self) -> None:
     with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "fp8"}, clear=True), patch("server.vllm_options.on_tpu_platform", return_value=True):
       self.assertEqual(
         sampler_precision_engine_kwargs(is_lora=False),
-        {"dtype": "bfloat16", "quantization": TPU_FP8_QUANTIZATION, "kv_cache_dtype": "auto"},
+        ({"dtype": "bfloat16", "quantization": TPU_FP8_QUANTIZATION, "kv_cache_dtype": "auto"}, {}),
       )
       args = engine_args(is_lora=False)
       self.assertEqual(args["dtype"], "bfloat16")
       self.assertEqual(args["quantization"], "fp8")
       self.assertEqual(args["kv_cache_dtype"], "auto")
+      self.assertNotIn("hf_overrides", args)
       cli = serve_args("Qwen/Qwen3-1.7B-Base", is_lora=False)
       self.assertEqual(cli[cli.index("--quantization") + 1], "fp8")
       self.assertEqual(cli[cli.index("--kv-cache-dtype") + 1], "auto")
+      self.assertNotIn("--hf-overrides", cli)
 
   def test_tpu_rejects_gpu_only_fp8_modes(self) -> None:
     for mode in ("fp8_per_block", "fp8_per_tensor"):
@@ -132,8 +143,11 @@ class TpuFp8SamplerOptionsTest(unittest.TestCase):
       sampler_accel_prefs="tpu",
       sampler_dtype="fp8",
     )
-    env = worker_env(meta, meta.base_model, "m1", is_lora=False, role="sampler")
+    with patch.dict(os.environ, {"OPEN_RL_FP8_LM_HEAD": "1"}, clear=True):
+      env = worker_env(meta, meta.base_model, "m1", is_lora=False, role="sampler")
+      trainer_env = worker_env(meta, meta.base_model, "m1", is_lora=False, role="trainer")
     self.assertEqual(env["OPEN_RL_SAMPLER_DTYPE"], "fp8")
-    trainer_env = worker_env(meta, meta.base_model, "m1", is_lora=False, role="trainer")
+    self.assertNotIn("OPEN_RL_FP8_LM_HEAD", env)
     self.assertNotIn("OPEN_RL_SAMPLER_DTYPE", trainer_env)
     self.assertNotIn("OPEN_RL_SAMPLER_DTYPE", ENGINE_ENV)
+    self.assertNotIn("OPEN_RL_FP8_LM_HEAD", ENGINE_ENV)

@@ -63,8 +63,9 @@ def pod_spec(accelerator: Accelerator, role: str) -> PodSpec:
     return PodSpec("OPEN_RL_WORKER_IMAGE", "ghcr.io/openrl-dev/openrl/server:latest", "nvidia.com/gpu", None, "OPEN_RL_GPU_WORKER_ENV_CONFIGMAP")
   # GKE taints TPU nodes with google.com/tpu. Both roles outgrow a container's 64 MB /dev/shm: torch_tpu writes a
   # copy of every compiled program there (its tier-2 cache, always on with the tier-3 cache), and vLLM on TPU uses
-  # it for its own shared memory too.
-  shm = [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}]
+  # it for its own shared memory too. Leave sizeLimit unset (matching multi-GPU dshm) so tmpfs scales with the
+  # whole-node pod's memory cgroup instead of hitting a fixed 4 GiB ceiling on large multi-chip models.
+  shm = [{"name": "dshm", "emptyDir": {"medium": "Memory"}}]
   shm_mounts = [{"name": "dshm", "mountPath": "/dev/shm"}]
   # OPEN_RL_DEVICE stays on the pod spec so custom user trainer images also
   # pick TPU; TORCH_TPU_DEFER_AND_FUSE defaults in Dockerfile.tpu so the

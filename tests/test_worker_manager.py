@@ -343,7 +343,10 @@ class ApiServerMetadataExtractionTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(meta_dict["base_model"], "Qwen/Qwen2.5-0.5B")
     self.assertEqual(meta_dict["fine_tuning_type"], "full")
     self.assertEqual(meta_dict["weight_sync_config"]["strategy"], "full")
-    self.assertEqual(meta_dict["full_config"], {"seed": 7, "cpu_offload": True, "weight_sync_strategy": "full"})
+    self.assertEqual(
+      meta_dict["full_config"],
+      {"seed": 7, "cpu_offload": True, "weight_sync_strategy": "full", "master_dtype": None},
+    )
 
 
 class ApiServerFutureTranslationTest(unittest.TestCase):
