@@ -171,12 +171,14 @@ class Footprint:
     return result
 
 
-def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str) -> int:
-  device = params * SAMPLER_WEIGHT_BYTES_PER_PARAM
-  device += SAMPLER_OVERHEAD_BYTES + int(params * SAMPLER_OVERHEAD_BYTES_PER_PARAM)
+def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str, shards: int = 1) -> int:
+  sharded = params * SAMPLER_WEIGHT_BYTES_PER_PARAM + int(params * SAMPLER_OVERHEAD_BYTES_PER_PARAM)
+  sharded += kv_bytes_per_token * SAMPLER_KV_TOKENS
+  fixed = SAMPLER_OVERHEAD_BYTES
   if kind == "lora":
-    device += SAMPLER_LORA_SLOT_BYTES + int(params * SAMPLER_LORA_SLOT_BYTES_PER_PARAM)
-  return device + kv_bytes_per_token * SAMPLER_KV_TOKENS
+    sharded += int(params * SAMPLER_LORA_SLOT_BYTES_PER_PARAM)
+    fixed += SAMPLER_LORA_SLOT_BYTES
+  return sharded // shards + fixed
 
 
 def footprint(
@@ -191,11 +193,11 @@ def footprint(
 ) -> Footprint:
   """Device bytes are per device; host bytes are for the whole pod (`devices` processes).
 
-  A trainer sharded over `shards` devices holds that fraction of its weights,
-  gradients and optimizer state on each chip (plus the full activation reserve),
-  and loads shards directly without replicating a full CPU-offloaded copy per
-  rank (holding one gathered bf16 copy + serialization buffer on rank 0 during
-  checkpoint saves, plus per-rank process overhead).
+  A worker sharded over `shards` devices splits its per-parameter state (and KV
+  cache for a sampler) across chips while keeping its fixed per-rank reserve
+  unsharded. A sharded trainer loads shards directly without replicating a full
+  CPU-offloaded copy per rank (holding one gathered bf16 copy + serialization
+  buffer on rank 0 during checkpoint saves, plus per-rank process overhead).
   """
   # TPU shares the device formula; the figure only places the worker on a chip.
   model = normalize_model_id(base_model)
@@ -207,7 +209,7 @@ def footprint(
   if role == "trainer":
     device = params * TRAINER_DEVICE_BYTES_PER_PARAM[kind] // shards + TRAINER_DEVICE_RESERVE_BYTES
   else:
-    device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind) // shards
+    device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind, shards=shards)
   if role == "trainer" and shards > 1:
     host = params * SHARDED_TRAINER_HOST_BYTES_PER_PARAM + HOST_OVERHEAD_BYTES[(accelerator, role)] * devices
   else:

@@ -850,6 +850,58 @@ class TrainerBackendTest(ApiServerTest):
       self.assertEqual(cp.status_code, 400)
       self.assertIn("openrl.trainer_cp above 1", cp.json()["error"])
 
+      # Tensor-parallel sampler on TPU is accepted for FFT and refused for LoRA.
+      tp = self.post(
+        "create_model",
+        {"base_model": "Qwen/Qwen3-8B", "user_metadata": {**base, "openrl.sampler_accel_prefs": "tpu", "openrl.sampler_device_count": "4"}},
+      )
+      self.assertEqual(tp.status_code, 200, tp.text)
+      self.assertEqual(self.metadata(tp.json()["request_id"])["sampler_device_count"], 4)
+
+      tp_lora = self.post(
+        "create_model",
+        {"base_model": "Qwen/Qwen3-8B", "user_metadata": {"openrl.sampler_accel_prefs": "tpu", "openrl.sampler_device_count": "4"}},
+      )
+      self.assertEqual(tp_lora.status_code, 400)
+      self.assertIn("sampler_device_count above 1 on TPU", tp_lora.json()["error"])
+
+  def test_multi_device_sampler_is_implicitly_exclusive_for_validation_and_cpu_offload(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
+      # GPU trainer + 4-device TPU sampler is implicitly exclusive: accepted without openrl.exclusive=true, and CPU offload defaults off.
+      mixed = self.post(
+        "create_model",
+        {
+          "base_model": "Qwen/Qwen3-8B",
+          "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.sampler_accel_prefs": "tpu", "openrl.sampler_device_count": "4"},
+        },
+      )
+      self.assertEqual(mixed.status_code, 200, mixed.text)
+      mixed_meta = self.metadata(mixed.json()["request_id"])
+      self.assertFalse(mixed_meta["full_config"]["cpu_offload"])
+
+      # GPU FFT + 4-device GPU sampler without explicit exclusive or fft_cpu_offload defaults cpu_offload=False (matching OPEN_RL_TIME_SLICING=off).
+      gpu_tp = self.post(
+        "create_model",
+        {"base_model": "Qwen/Qwen3-8B", "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.sampler_device_count": "4"}},
+      )
+      self.assertEqual(gpu_tp.status_code, 200, gpu_tp.text)
+      self.assertFalse(self.metadata(gpu_tp.json()["request_id"])["full_config"]["cpu_offload"])
+
+      # Explicit fft_cpu_offload still wins, and single-device shared GPU FFT still defaults cpu_offload=True.
+      explicit = self.post(
+        "create_model",
+        {
+          "base_model": "Qwen/Qwen3-8B",
+          "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.sampler_device_count": "4", "openrl.fft_cpu_offload": "true"},
+        },
+      )
+      self.assertEqual(explicit.status_code, 200, explicit.text)
+      self.assertTrue(self.metadata(explicit.json()["request_id"])["full_config"]["cpu_offload"])
+
+      shared = self.post("create_model", {"base_model": "Qwen/Qwen3-8B", "user_metadata": {"openrl.fine_tuning_type": "full"}})
+      self.assertEqual(shared.status_code, 200, shared.text)
+      self.assertTrue(self.metadata(shared.json()["request_id"])["full_config"]["cpu_offload"])
+
   def test_sampler_dtype_validation_on_create_model(self) -> None:
     with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
       for mode in ("bfloat16", "float32", "fp8", "fp8_per_block", "fp8_per_tensor"):

@@ -2,7 +2,16 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from server.estimator import GIB, MODEL_TO_KV_BYTES_PER_TOKEN, SAMPLER_KV_TOKENS, footprint, normalize_model_id, parameter_count
+from server.estimator import (
+  GIB,
+  MODEL_TO_KV_BYTES_PER_TOKEN,
+  SAMPLER_KV_TOKENS,
+  SAMPLER_LORA_SLOT_BYTES,
+  SAMPLER_OVERHEAD_BYTES,
+  footprint,
+  normalize_model_id,
+  parameter_count,
+)
 
 
 def kv_cache_bytes(model: str) -> int:
@@ -127,6 +136,14 @@ class FootprintTest(unittest.TestCase):
     fp32 = footprint("Qwen/Qwen3-32B", "full", "trainer", accelerator="tpu", devices=8, shards=8)
     self.assertGreater(fp14.accelerator_bytes, sharded.accelerator_bytes)
     self.assertGreater(fp32.host_request_bytes, fp14.host_request_bytes)
+
+  def test_sharded_sampler_keeps_fixed_overhead_unsharded(self) -> None:
+    for kind, fixed in (("full", SAMPLER_OVERHEAD_BYTES), ("lora", SAMPLER_OVERHEAD_BYTES + SAMPLER_LORA_SLOT_BYTES)):
+      with self.subTest(kind=kind):
+        single = footprint("Qwen/Qwen3-8B", kind, "sampler", accelerator="gpu")
+        sharded = footprint("Qwen/Qwen3-8B", kind, "sampler", accelerator="gpu", devices=4, shards=4)
+        self.assertEqual(sharded.accelerator_bytes, (single.accelerator_bytes - fixed) // 4 + fixed)
+        self.assertGreater(sharded.accelerator_bytes, single.accelerator_bytes // 4)
 
 
 if __name__ == "__main__":

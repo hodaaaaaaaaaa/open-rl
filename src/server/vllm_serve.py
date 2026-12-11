@@ -3,11 +3,12 @@
 import json
 import os
 
-from server.vllm_options import SAMPLER_PORT, serve_args
+from server.vllm_options import SAMPLER_PORT, prefetch_for_tensor_parallel, serve_args
 
 
 def main() -> None:
   base_model = os.environ["BASE_MODEL"]
+  prefetch_for_tensor_parallel(base_model)
   # The pool's EPP subscribes to these events at llm-d's default port and topic prefix; the topic names the pod and the served model.
   topic = f"kv@{os.environ['POD_IP']}:{SAMPLER_PORT}@{base_model}"
   kv_events = {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://*:5557", "topic": topic}

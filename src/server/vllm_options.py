@@ -113,6 +113,33 @@ def sampler_precision_engine_kwargs(is_lora: bool) -> tuple[dict[str, Any], dict
   )
 
 
+def tensor_parallel_size() -> int:
+  """Devices the engine splits the model over, one vLLM worker each. The API server sets it from openrl.sampler_device_count."""
+  return int(os.getenv("VLLM_TENSOR_PARALLEL_SIZE", "1"))
+
+
+# Formats vLLM never loads, often bundled alongside safetensors on the Hub (e.g. Llama original/, TF/Flax/ONNX exports).
+PREFETCH_IGNORE = ("original/*", "onnx/*", "*.msgpack", "*.h5", "*.ot", "*.onnx", "*.onnx_data", "*.tflite", "*.gguf")
+LEGACY_WEIGHT_PATTERNS = ("*.bin", "*.pt", "*.pth")
+
+
+def prefetch_for_tensor_parallel(base_model: str) -> None:
+  """Populate the HF cache once before vLLM spawns tensor-parallel workers so they do not race on shared cache lock files."""
+  if tensor_parallel_size() <= 1 or os.path.isdir(base_model):
+    return
+  from huggingface_hub import HfApi, snapshot_download
+
+  ignore = list(PREFETCH_IGNORE)
+  try:
+    files = HfApi().list_repo_files(base_model)
+  except Exception:
+    files = []
+  # Match vLLM's auto loader: skip legacy PyTorch weights once safetensors are present.
+  if any(path.endswith(".safetensors") and not path.startswith(("original/", "onnx/")) for path in files):
+    ignore.extend(LEGACY_WEIGHT_PATTERNS)
+  snapshot_download(base_model, ignore_patterns=ignore)
+
+
 def text_only_engine_kwargs() -> dict:
   """Stop vLLM reserving an encoder cache OpenRL can never use.
 
@@ -179,7 +206,8 @@ def sampler_batch_limits(device_memory_bytes: int | None = None) -> dict[str, in
   VLLM_MAX_NUM_SEQS / VLLM_MAX_NUM_BATCHED_TOKENS win; otherwise size by memory.
   """
   if device_memory_bytes is None:
-    device_memory_bytes = detected_device_memory_bytes()
+    # A tensor-parallel engine's KV cache spans all its devices.
+    device_memory_bytes = detected_device_memory_bytes() * tensor_parallel_size()
   gib = device_memory_bytes / 2**30
   if gib >= 60:
     seqs, tokens = 256, 16384
@@ -262,6 +290,8 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   args.update(logprobs_engine_kwargs())
   precision_kwargs, precision_hf_overrides = sampler_precision_engine_kwargs(is_lora)
   args.update(precision_kwargs)
+  if tensor_parallel_size() > 1:
+    args["tensor_parallel_size"] = tensor_parallel_size()
   if os.getenv("VLLM_ENFORCE_EAGER", "0") == "1":
     args["enforce_eager"] = True
   elif not on_tpu_platform():
