@@ -26,10 +26,12 @@ def check_supported(
   sampler: Accelerator,
   exclusive: bool,
   trainer_device_count: int = 1,
+  sampler_device_count: int = 1,
 ) -> None:
   """Refuse a model whose workers could land where they cannot run."""
   # Time slicing parks FFT workers with vLLM sleep mode and CPU offload, which TPU workers lack.
-  if fine_tuning_type == "full" and not exclusive and "tpu" in (trainer, sampler):
+  # Multi-device workers are always exclusive and never time-sliced.
+  if fine_tuning_type == "full" and not exclusive and trainer_device_count == 1 and sampler_device_count == 1 and "tpu" in (trainer, sampler):
     raise ValueError("Full fine-tuning on TPU needs openrl.exclusive=true")
   # A job's own trainer image may run on TPU if it carries torch_tpu.
   if trainer_backend == "automodel" and trainer == "tpu":
@@ -37,6 +39,9 @@ def check_supported(
   # torchtitan's TPU stack shards full fine-tuning over the chips of a node.
   if trainer_backend == "torchtitan" and not (trainer == "tpu" and trainer_device_count > 1):
     raise ValueError("openrl.trainer_backend=torchtitan needs a TPU trainer with openrl.trainer_device_count above 1")
+  # vllm-torchtpu does not yet serve LoRA across tensor-parallel ranks (vllm-project/vllm-torchtpu#3605).
+  if fine_tuning_type == "lora" and sampler == "tpu" and sampler_device_count > 1:
+    raise ValueError("openrl.sampler_device_count above 1 on TPU supports full fine-tuning only")
 
 
 @dataclass(frozen=True)
@@ -58,8 +63,9 @@ def pod_spec(accelerator: Accelerator, role: str) -> PodSpec:
     return PodSpec("OPEN_RL_WORKER_IMAGE", "ghcr.io/openrl-dev/openrl/server:latest", "nvidia.com/gpu", None, "OPEN_RL_GPU_WORKER_ENV_CONFIGMAP")
   # GKE taints TPU nodes with google.com/tpu. Both roles outgrow a container's 64 MB /dev/shm: torch_tpu writes a
   # copy of every compiled program there (its tier-2 cache, always on with the tier-3 cache), and vLLM on TPU uses
-  # it for its own shared memory too.
-  shm = [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}]
+  # it for its own shared memory too. Leave sizeLimit unset (matching multi-GPU dshm) so tmpfs scales with the
+  # whole-node pod's memory cgroup instead of hitting a fixed 4 GiB ceiling on large multi-chip models.
+  shm = [{"name": "dshm", "emptyDir": {"medium": "Memory"}}]
   shm_mounts = [{"name": "dshm", "mountPath": "/dev/shm"}]
   # OPEN_RL_DEVICE stays on the pod spec so custom user trainer images also
   # pick TPU; TORCH_TPU_DEFER_AND_FUSE defaults in Dockerfile.tpu so the

@@ -54,8 +54,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # --- Multi-chip TorchTitan TPU trainer (`--target torchtitan`) ---
 # Lives in its own target because torchtitan pulls in jax, tokamax, triton and
 # torchao, which must not enter the project's lock. Branching from `base`
-# before `COPY . .` shares the TPU base without busting the torchtitan layer
-# cache on source-only edits.
+# before `COPY src/ ./src/` shares the TPU base without busting the torchtitan
+# layer cache on source-only edits.
 FROM base AS torchtitan
 
 # Fetch google-pytorch/torchtitan at a pinned commit.
@@ -80,7 +80,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv pip check --python /app/.venv/bin/python \
     && rm -f /tmp/constraints.txt /tmp/requirements.torchtitan.lock
 
-COPY . .
+COPY README.md ./
+COPY src/ ./src/
+COPY tests/ ./tests/
 
 RUN uv sync --frozen --extra tpu --extra cluster --inexact
 
@@ -100,8 +102,10 @@ CMD ["uv", "run", "python", "-u", "-m", "server.training_requests_processor"]
 # --- Single-chip TPU trainer (default target) ---
 FROM base AS trainer
 
-# Copy source code
-COPY . .
+# Copy only Python source (plus README.md for pyproject.toml metadata) so
+# doc/test/scheduler edits do not bust this layer.
+COPY README.md ./
+COPY src/ ./src/
 
 # Install the project.
 RUN uv sync --frozen --extra tpu --extra cluster

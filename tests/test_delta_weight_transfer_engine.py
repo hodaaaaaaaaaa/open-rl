@@ -1,5 +1,6 @@
 """File validation and integration with the installed vLLM weight loader."""
 
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -10,7 +11,17 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import save_file
 
-from server.delta_weight_transfer_engine import DeltaSnapshotWeightTransferEngine, read_sparse_patches, read_weight_metadata
+if importlib.util.find_spec("vllm") is None:
+  raise unittest.SkipTest("vllm is not installed")
+
+from server.delta_weight_transfer_engine import (
+  DeltaSnapshotWeightTransferEngine,
+  _has_fp8_weights,
+  check_weight_dtype,
+  install_fp8_lm_head_hook,
+  read_sparse_patches,
+  read_weight_metadata,
+)
 
 
 def write_delta(path, names=None, shapes=None, tensors=None, **metadata):
@@ -284,3 +295,79 @@ class WeightTransferEngineTest(unittest.TestCase):
       with self.assertRaisesRegex(ValueError, "weight_sync_strategy=full"):
         self.apply(engine, delta_dir)
       self.assertEqual(torch.count_nonzero(model.qkv), 0)
+
+  def test_check_weight_dtype_validates_metadata(self):
+    check_weight_dtype({}, torch.bfloat16)
+    check_weight_dtype({"dtype": "bfloat16"}, torch.bfloat16)
+    check_weight_dtype({"dtype": "float32"}, torch.bfloat16)
+    with self.assertRaisesRegex(ValueError, "Unsupported checkpoint dtype"):
+      check_weight_dtype({"dtype": "int8"}, torch.bfloat16)
+
+  def test_sparse_deltas_patch_fp8_model_via_cpu_shadow(self):
+    class Fp8Model(PackedModel):
+      def __init__(self):
+        super().__init__()
+        self.fp8_param = torch.nn.Parameter(torch.zeros(4, 2, dtype=torch.float8_e4m3fn), requires_grad=False)
+
+    with tempfile.TemporaryDirectory() as base_dir, tempfile.TemporaryDirectory() as delta_dir:
+      save_file({"q_proj.weight": torch.zeros(4, 2, dtype=torch.bfloat16)}, Path(base_dir) / "model.safetensors")
+      model = Fp8Model()
+      self.assertTrue(_has_fp8_weights(model))
+      write_delta(delta_dir, base_model=base_dir, dtype="bfloat16")
+      engine = self.make_engine(model)
+      with (
+        patch("server.delta_weight_transfer_engine.initialize_layerwise_reload") as start,
+        patch("server.delta_weight_transfer_engine.finalize_layerwise_reload") as finish,
+        patch("server.delta_weight_transfer_engine.refresh_fp8_lm_head_caches") as refresh,
+      ):
+        self.apply(engine, delta_dir)
+        start.assert_called_once_with(model)
+        finish.assert_called_once_with(model, engine.model_config)
+        refresh.assert_called_once_with(model)
+      expected = torch.zeros(4, 2, dtype=torch.bfloat16)
+      expected.view(-1)[torch.tensor([1, 6])] = torch.tensor([7.0, 9.0], dtype=torch.bfloat16)
+      self.assertTrue(torch.equal(model.qkv[:4], expected.to(model.qkv.dtype)))
+
+      # Empty sparse delta should skip layerwise reload.
+      write_delta(delta_dir, names=[], shapes=[], tensors={}, base_model=base_dir)
+      with patch("server.delta_weight_transfer_engine.initialize_layerwise_reload") as start:
+        self.apply(engine, delta_dir)
+        start.assert_not_called()
+
+  def test_sparse_deltas_refuse_tpu_fp8_before_cpu_shadow_path(self):
+    class TpuFp8Model(FlippedModel):
+      def __init__(self):
+        super().__init__()
+        self.fp8_param = torch.nn.Parameter(torch.zeros(4, 2, dtype=torch.float8_e4m3fn), requires_grad=False)
+
+    with tempfile.TemporaryDirectory() as delta_dir:
+      model = TpuFp8Model()
+      self.assertTrue(_has_fp8_weights(model))
+      write_delta(delta_dir)
+      engine = self.make_engine(model)
+      with (
+        patch.object(engine, "_apply_sparse_patches_via_shadow") as shadow_apply,
+        self.assertRaisesRegex(ValueError, "weight_sync_strategy=full"),
+      ):
+        self.apply(engine, delta_dir)
+      shadow_apply.assert_not_called()
+
+  def test_fp8_lm_head_hook_is_opt_in_and_skipped_on_tpu_or_without_cuda(self):
+    import os
+
+    with patch.dict(os.environ, {}, clear=True):
+      install_fp8_lm_head_hook()
+
+    with (
+      patch.dict(os.environ, {"OPEN_RL_FP8_LM_HEAD": "1"}, clear=True),
+      patch("server.delta_weight_transfer_engine.on_tpu_platform", return_value=True),
+      patch("torch.cuda.is_available", return_value=True),
+    ):
+      install_fp8_lm_head_hook()
+
+    with (
+      patch.dict(os.environ, {"OPEN_RL_FP8_LM_HEAD": "1"}, clear=True),
+      patch("server.delta_weight_transfer_engine.on_tpu_platform", return_value=False),
+      patch("torch.cuda.is_available", return_value=False),
+    ):
+      install_fp8_lm_head_hook()

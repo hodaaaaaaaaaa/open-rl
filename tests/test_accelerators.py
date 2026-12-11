@@ -58,6 +58,14 @@ class CheckSupportedTest(unittest.TestCase):
       with self.subTest(trainer=trainer, devices=devices), self.assertRaisesRegex(ValueError, "trainer_backend=torchtitan"):
         check_supported("full", "torchtitan", trainer, "tpu", True, trainer_device_count=devices)
 
+  def test_multi_chip_tpu_sampler_refuses_lora_and_allows_fft(self) -> None:
+    check_supported("full", "torchtitan", "tpu", "tpu", True, trainer_device_count=4, sampler_device_count=4)
+    # Multi-device workers are implicitly exclusive, so FFT on TPU needs no explicit exclusive=True.
+    check_supported("full", "pytorch", "gpu", "tpu", False, sampler_device_count=4)
+    check_supported("full", "torchtitan", "tpu", "tpu", False, trainer_device_count=4)
+    with self.assertRaisesRegex(ValueError, "sampler_device_count above 1 on TPU"):
+      check_supported("lora", "pytorch", "tpu", "tpu", True, sampler_device_count=4)
+
 
 class PodSpecTest(unittest.TestCase):
   def test_gpu_workers_keep_todays_pod(self) -> None:
@@ -77,7 +85,7 @@ class PodSpecTest(unittest.TestCase):
     self.assertEqual((spec.toleration_key, spec.workload_type), ("google.com/tpu", "TPU"))
     self.assertEqual(spec.env_configmap_env, "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP")
     self.assertEqual(spec.env, {"OPEN_RL_DEVICE": "tpu"})
-    self.assertEqual(spec.volumes, [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}])
+    self.assertEqual(spec.volumes, [{"name": "dshm", "emptyDir": {"medium": "Memory"}}])
     self.assertEqual(spec.volume_mounts, [{"name": "dshm", "mountPath": "/dev/shm"}])
 
   def test_tpu_sampler(self) -> None:
@@ -86,7 +94,7 @@ class PodSpecTest(unittest.TestCase):
     self.assertEqual((spec.toleration_key, spec.workload_type), ("google.com/tpu", "TPU"))
     self.assertEqual(spec.env_configmap_env, "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP")
     self.assertEqual(spec.env, {})
-    self.assertEqual(spec.volumes, [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}])
+    self.assertEqual(spec.volumes, [{"name": "dshm", "emptyDir": {"medium": "Memory"}}])
     self.assertEqual(spec.volume_mounts, [{"name": "dshm", "mountPath": "/dev/shm"}])
 
 

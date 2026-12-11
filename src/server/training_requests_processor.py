@@ -373,6 +373,13 @@ class TrainingRequestsProcessor:
           result["rank"] = command.lora_config.rank
         return result
       case commands.CreateModelFromState():
+        if hasattr(self.worker, "set_master_dtype"):
+          master_dtype = (
+            command.master_dtype
+            if command.master_dtype is not None
+            else (command.full_config.master_dtype if command.full_config is not None else None)
+          )
+          self.worker.set_master_dtype(master_dtype)
         kwargs = {"config": command.full_config} if command.full_config is not None else {}
         result = await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer, **kwargs)
         return {

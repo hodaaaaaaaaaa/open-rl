@@ -1,6 +1,8 @@
 """Sizes a worker from its model's parameter count."""
 
 import logging
+import math
+import os
 import re
 from dataclasses import dataclass
 
@@ -67,9 +69,11 @@ def parameter_count(base_model: str) -> int | None:
   return MODEL_TO_PARAM_COUNT.get(normalize_model_id(base_model))
 
 
-# Trainer on the device: fft 8 B/param (bf16 weights + grads + fp32 master),
-# frozen base 2 B/param; plus activations.
+# Trainer on the device: fft 8 B/param (bf16 weights + grads + optimizer),
+# frozen base 2 B/param; plus activations. FP32 master weights + fp32 AdamW
+# moments under bf16 compute add 8 B/param on device and host.
 TRAINER_DEVICE_BYTES_PER_PARAM = {"full": 8, "lora": 2}
+MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM = 8
 TRAINER_DEVICE_RESERVE_BYTES = 4 * GIB
 # Sampler on the device: bf16 weights, vLLM's activation peak and CUDA graphs,
 # LoRA slot buffers (max_loras 8, rank 64) for a LoRA sampler, and a KV cache
@@ -99,9 +103,11 @@ SHARDED_TRAINER_HOST_BYTES_PER_PARAM = 4
 # Qwen2.5-0.5B at the 16384-token / 256-seq tier, which OOM-killed an 8 GiB
 # pod limit) while staying well within a 48 GB v5e node's host memory.
 HOST_OVERHEAD_BYTES = {("gpu", "trainer"): 20 * GIB, ("gpu", "sampler"): 24 * GIB, ("tpu", "trainer"): 23 * GIB, ("tpu", "sampler"): 16 * GIB}
-# Limits equal requests. Placement admits pods by request, so a pod that
-# could burst past it can push a co-seated neighbour into the kernel's OOM
-# killer; an 8B FFT sampler ran at 39Gi against a 34Gi request.
+# Limits equal requests on GPU hosts, where multiple workers can share a node
+# (multi-GPU or time-slicing) and a bursting pod can push a co-seated neighbour
+# into the kernel's OOM killer (an 8B FFT sampler ran at 39Gi against a 34Gi
+# request). TPU workers own a whole node, so their estimator omits the memory
+# limit and lets the scheduler cap the container from the node's available RAM.
 HOST_LIMIT_FACTOR = 1.0
 
 
@@ -109,27 +115,70 @@ def gib(n: int) -> str:
   return f"{-(-n // GIB)}Gi"
 
 
+def parse_gib(value: str) -> int:
+  """Parse a positive finite GiB string such as ``'240Gi'`` or ``'240'`` into bytes."""
+  raw = value.strip()
+  if not raw:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be a positive number with optional 'Gi' suffix")
+  if raw.endswith("Gi"):
+    num_str = raw[:-2].strip()
+  else:
+    num_str = raw
+  try:
+    gib_val = float(num_str)
+  except ValueError as exc:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be a positive number with optional 'Gi' suffix") from exc
+  if not math.isfinite(gib_val) or gib_val <= 0.0:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be finite and > 0")
+  return int(gib_val * GIB)
+
+
+FFT_TRAINER_HOST_MEMORY_ENV: dict[Accelerator, str] = {
+  "gpu": "OPEN_RL_FFT_TRAINER_GPU_HOST_MEMORY",
+  "tpu": "OPEN_RL_FFT_TRAINER_TPU_HOST_MEMORY",
+}
+
+
+def check_fft_trainer_host_memory() -> None:
+  """Validate FFT trainer host memory override env vars eagerly at API server startup."""
+  for env_name in ("OPEN_RL_FFT_TRAINER_HOST_MEMORY", *FFT_TRAINER_HOST_MEMORY_ENV.values()):
+    if env_name not in os.environ:
+      continue
+    raw = os.environ[env_name]
+    if raw == "":
+      continue
+    try:
+      parse_gib(raw)
+    except ValueError as exc:
+      raise RuntimeError(f"{env_name}={raw!r} is invalid: {exc}") from exc
+
+
 @dataclass(frozen=True)
 class Footprint:
   accelerator_bytes: int
   host_request_bytes: int
-  host_limit_bytes: int
+  host_limit_bytes: int | None
 
   @property
   def accelerator(self) -> str:
     return gib(self.accelerator_bytes)
 
   @property
-  def resources(self) -> dict:
-    return {"requests": {"memory": gib(self.host_request_bytes)}, "limits": {"memory": gib(self.host_limit_bytes)}}
+  def resources(self) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {"requests": {"memory": gib(self.host_request_bytes)}}
+    if self.host_limit_bytes is not None:
+      result["limits"] = {"memory": gib(self.host_limit_bytes)}
+    return result
 
 
-def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str) -> int:
-  device = params * SAMPLER_WEIGHT_BYTES_PER_PARAM
-  device += SAMPLER_OVERHEAD_BYTES + int(params * SAMPLER_OVERHEAD_BYTES_PER_PARAM)
+def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str, shards: int = 1) -> int:
+  sharded = params * SAMPLER_WEIGHT_BYTES_PER_PARAM + int(params * SAMPLER_OVERHEAD_BYTES_PER_PARAM)
+  sharded += kv_bytes_per_token * SAMPLER_KV_TOKENS
+  fixed = SAMPLER_OVERHEAD_BYTES
   if kind == "lora":
-    device += SAMPLER_LORA_SLOT_BYTES + int(params * SAMPLER_LORA_SLOT_BYTES_PER_PARAM)
-  return device + kv_bytes_per_token * SAMPLER_KV_TOKENS
+    sharded += int(params * SAMPLER_LORA_SLOT_BYTES_PER_PARAM)
+    fixed += SAMPLER_LORA_SLOT_BYTES
+  return sharded // shards + fixed
 
 
 def footprint(
@@ -140,14 +189,15 @@ def footprint(
   *,
   devices: int = 1,
   shards: int = 1,
+  master_dtype: str | None = None,
 ) -> Footprint:
   """Device bytes are per device; host bytes are for the whole pod (`devices` processes).
 
-  A trainer sharded over `shards` devices holds that fraction of its weights,
-  gradients and optimizer state on each chip (plus the full activation reserve),
-  and loads shards directly without replicating a full CPU-offloaded copy per
-  rank (holding one gathered bf16 copy + serialization buffer on rank 0 during
-  checkpoint saves, plus per-rank process overhead).
+  A worker sharded over `shards` devices splits its per-parameter state (and KV
+  cache for a sampler) across chips while keeping its fixed per-rank reserve
+  unsharded. A sharded trainer loads shards directly without replicating a full
+  CPU-offloaded copy per rank (holding one gathered bf16 copy + serialization
+  buffer on rank 0 during checkpoint saves, plus per-rank process overhead).
   """
   # TPU shares the device formula; the figure only places the worker on a chip.
   model = normalize_model_id(base_model)
@@ -159,9 +209,22 @@ def footprint(
   if role == "trainer":
     device = params * TRAINER_DEVICE_BYTES_PER_PARAM[kind] // shards + TRAINER_DEVICE_RESERVE_BYTES
   else:
-    device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind) // shards
+    device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind, shards=shards)
   if role == "trainer" and shards > 1:
     host = params * SHARDED_TRAINER_HOST_BYTES_PER_PARAM + HOST_OVERHEAD_BYTES[(accelerator, role)] * devices
   else:
     host = (params * HOST_BYTES_PER_PARAM[(kind, role)] + HOST_OVERHEAD_BYTES[(accelerator, role)]) * devices
-  return Footprint(device, host, int(host * HOST_LIMIT_FACTOR))
+  if role == "trainer" and kind == "full" and master_dtype == "float32":
+    device += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM // shards
+    host += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM * (1 if shards > 1 else devices)
+  override: str | None = None
+  if (kind, role) == ("full", "trainer"):
+    override = os.getenv(FFT_TRAINER_HOST_MEMORY_ENV[accelerator])
+    # Legacy unscoped override applies to GPU only so a GPU override does not
+    # exceed smaller TPU node host memory on mixed GPU+TPU clusters.
+    if not override and accelerator == "gpu":
+      override = os.getenv("OPEN_RL_FFT_TRAINER_HOST_MEMORY")
+  if override:
+    host = parse_gib(override)
+  host_limit = None if accelerator == "tpu" else int(host * HOST_LIMIT_FACTOR)
+  return Footprint(device, host, host_limit)

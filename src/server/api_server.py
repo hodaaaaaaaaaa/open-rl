@@ -46,7 +46,17 @@ from server.vllm_options import MAX_TOPK_SAMPLE_LOGPROBS, max_topk_sample_logpro
 from server.worker_manager import LocalWorkerManager, WorkerManager, create_worker_manager, default_metadata, owner_id, owner_of, runtime_of
 from training import commands
 from training.commands import Command
-from training.types import TRAINER_BACKENDS, Datum, FFTConfig, FineTuningType, LoraConfig, SamplerDtype, check_sampler_dtype
+from training.types import (
+  TRAINER_BACKENDS,
+  Datum,
+  Dtype,
+  FFTConfig,
+  FineTuningType,
+  LoraConfig,
+  SamplerDtype,
+  check_master_dtype,
+  check_sampler_dtype,
+)
 
 store = get_store()
 state = get_state_store()
@@ -293,8 +303,15 @@ class Settings(BaseModel):
     le=8,
     # Named trainer_gpus before; the old name stays accepted.
     validation_alias=AliasChoices(f"{SETTINGS_PREFIX}trainer_device_count", f"{SETTINGS_PREFIX}trainer_gpus"),
-    description="Accelerator devices the trainer drives as one data-parallel torchrun group. More than one is Automodel only "
-    "and makes the model exclusive. openrl.trainer_gpus is a deprecated name for this setting.",
+    description="Accelerator devices the trainer drives as one data-parallel torchrun group. More than one needs Automodel or "
+    "torchtitan, and makes the model exclusive. openrl.trainer_gpus is a deprecated name for this setting.",
+  )
+  sampler_device_count: int = Field(
+    default=1,
+    ge=1,
+    le=8,
+    description="Accelerator devices one sampler spreads the model over with vLLM tensor parallelism. More than one makes the "
+    "model exclusive: the sampler serves this model only.",
   )
   trainer_cp: int = Field(
     default=1,
@@ -310,7 +327,16 @@ class Settings(BaseModel):
     default=None,
     description=(
       "The precision mode of the vLLM sampler: bfloat16, float32, fp8 "
-      "(platform-appropriate FP8; on TPU uses vLLM-TPU online FP8), fp8_per_block (GPU-only), or fp8_per_tensor (GPU-only)."
+      "(platform-appropriate FP8; on TPU uses vLLM-TPU online FP8, on GPU uses blockwise FP8), "
+      "fp8_per_block (GPU-only), or fp8_per_tensor (GPU-only)."
+    ),
+  )
+  master_dtype: Dtype | None = Field(
+    default=None,
+    description=(
+      "Storage precision for trained weights and their AdamW moments in full fine-tuning. "
+      "Set to float32 to maintain fp32 master copies and fp32 optimizer moments alongside bf16 compute weights; "
+      "unset (or bfloat16) keeps weights and moments in the compute dtype. LoRA adapters always train in float32."
     ),
   )
   recipe: Literal["rl", "sft"] | None = Field(
@@ -611,6 +637,8 @@ async def _extract_and_persist_model_metadata(
   fine_tuning_type = settings.fine_tuning_type or checkpoint_kind or "lora"
   if fine_tuning_type == "full" and not is_fft_enabled():
     raise ValueError("Full Fine-Tuning (FFT) is disabled on this Open-RL API server instance")
+  if settings.master_dtype is not None:
+    check_master_dtype(fine_tuning_type, settings.master_dtype)
   fft_settings = {"weight_sync": settings.weight_sync, "fft_seed": settings.fft_seed, "fft_cpu_offload": settings.fft_cpu_offload}
   if fine_tuning_type != "full" and (given := [name for name, value in fft_settings.items() if value is not None]):
     raise ValueError(", ".join(f"{SETTINGS_PREFIX}{name}" for name in given) + " applies to fine_tuning_type=full only")
@@ -635,13 +663,15 @@ async def _extract_and_persist_model_metadata(
     worker_manager is None or isinstance(worker_manager, LocalWorkerManager)
   ):
     raise ValueError("TPU workers need a server that launches workers as pods")
+  effective_exclusive = settings.exclusive or settings.trainer_device_count > 1 or settings.sampler_device_count > 1
   check_supported(
     fine_tuning_type,
     settings.trainer_backend,
     settings.trainer_accel_prefs,
     settings.sampler_accel_prefs,
-    settings.exclusive,
+    effective_exclusive,
     settings.trainer_device_count,
+    settings.sampler_device_count,
   )
   if settings.trainer_device_count > 1 and settings.trainer_backend not in ("automodel", "torchtitan"):
     raise ValueError("openrl.trainer_device_count above 1 needs openrl.trainer_backend=automodel or torchtitan")
@@ -649,6 +679,8 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("openrl.trainer_cp above 1 needs openrl.trainer_backend=automodel")
   if settings.trainer_device_count > 1 and isinstance(worker_manager, LocalWorkerManager):
     raise ValueError("openrl.trainer_device_count above 1 needs a server that launches workers as pods")
+  if settings.sampler_device_count > 1 and (worker_manager is None or isinstance(worker_manager, LocalWorkerManager)):
+    raise ValueError("openrl.sampler_device_count above 1 needs a server that launches workers as pods")
   if settings.trainer_device_count % settings.trainer_cp:
     raise ValueError(f"openrl.trainer_cp={settings.trainer_cp} must divide openrl.trainer_device_count={settings.trainer_device_count}")
   weight_sync = settings.weight_sync or "delta"
@@ -661,9 +693,14 @@ async def _extract_and_persist_model_metadata(
   weight_sync_cfg = WeightSyncConfig(strategy=weight_sync)
   if fine_tuning_type == "full" and settings.trainer_accel_prefs == "tpu" and settings.fft_cpu_offload:
     raise ValueError("openrl.fft_cpu_offload=true is not supported on a TPU trainer")
-  # Nothing parks an exclusive trainer, so it stays on the GPU.
-  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not settings.exclusive
-  full_config = FFTConfig(seed=settings.fft_seed, cpu_offload=cpu_offload, weight_sync_strategy=weight_sync_cfg.strategy).model_dump()
+  # Nothing parks an exclusive or multi-device trainer, so it stays on the GPU.
+  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not effective_exclusive
+  full_config = FFTConfig(
+    seed=settings.fft_seed,
+    cpu_offload=cpu_offload,
+    weight_sync_strategy=weight_sync_cfg.strategy,
+    master_dtype=settings.master_dtype,
+  ).model_dump()
   model_id = model_id or str(uuid.uuid4())
   meta_obj = TrainingModelMetadata(
     base_model=base_model,
@@ -678,8 +715,10 @@ async def _extract_and_persist_model_metadata(
     trainer_accel_prefs=settings.trainer_accel_prefs,
     sampler_accel_prefs=settings.sampler_accel_prefs,
     trainer_device_count=settings.trainer_device_count,
+    sampler_device_count=settings.sampler_device_count,
     trainer_cp=settings.trainer_cp,
     sampler_dtype=settings.sampler_dtype,
+    master_dtype=settings.master_dtype,
     recipe=settings.recipe,
     client_log_id=settings.client_log_id,
   )
@@ -950,6 +989,9 @@ async def lifespan(_: FastAPI):
   task = None
   check_sampler_backend()
   check_lora_jobs_per_runtime()
+  from server.estimator import check_fft_trainer_host_memory
+
+  check_fft_trainer_host_memory()
   # The in-process trainer's records, and the requests this server enqueues, are written from here.
   run_records.start("api_server", worker_record=False)
   if is_fft_enabled() or os.getenv("REDIS_URL") or os.getenv("OPEN_RL_WORKER_MANAGER"):
@@ -1264,6 +1306,7 @@ async def create_model_from_state(req: CreateModelFromStateRequest, request: Req
     restore_optimizer=req.restore_optimizer,
     fine_tuning_type="full" if meta.fine_tuning_type == "full" else "lora",
     full_config=meta.full_config if meta.fine_tuning_type == "full" else None,
+    master_dtype=meta.master_dtype if meta.fine_tuning_type == "full" else None,
   )
   req_id = await launch_worker_and_enqueue(command, start_sampler=meta.recipe == "rl") if worker_manager is not None else await enqueue(command)
   return {"request_id": req_id}

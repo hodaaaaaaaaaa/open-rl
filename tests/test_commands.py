@@ -80,7 +80,10 @@ class CommandWireFormatTest(unittest.TestCase):
       commands.LoadWeights(request_id="r", model_id="m", state_path="/ckpt", full_config=cfg),
     ):
       raw = commands.wire(command)
-      self.assertEqual(raw["payload"]["full_config"], {"seed": None, "cpu_offload": False, "weight_sync_strategy": "full"})
+      self.assertEqual(
+        raw["payload"]["full_config"],
+        {"seed": None, "cpu_offload": False, "weight_sync_strategy": "full", "master_dtype": None},
+      )
       self.assertEqual(commands.parse_command(raw), command)
 
   def test_ambiguous_envelope_is_rejected(self) -> None:

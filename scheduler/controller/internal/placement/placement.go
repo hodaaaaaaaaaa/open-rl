@@ -53,9 +53,15 @@ type Node struct {
 	// Type is the accelerator type of the node's devices.
 	Type string
 	// DeviceCount and DeviceMemoryBytes come from the DRA driver, or for a TPU
-	// node from its allocatable chips and the per-chip memory table.
+	// node from its logical devices (physical chips * devices per chip) and the
+	// per-device memory table.
 	DeviceCount       int
 	DeviceMemoryBytes int64
+	// PodResourceCount is the extended-resource count a pod must request for a
+	// whole-node pool when physical chips differ from logical devices (e.g.
+	// dual-core TPU v7x: 4 physical chips expose 8 logical TensorCores). Zero
+	// defaults to DeviceCount.
+	PodResourceCount int
 	// HostMemoryBytes is the node's allocatable memory, which bounds how many
 	// workers can be parked here at once.
 	HostMemoryBytes int64

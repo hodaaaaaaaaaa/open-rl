@@ -347,6 +347,22 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     ]
     return torch.cat(chunks).reshape(rows, target_len)
 
+  def compute_target_and_topk_logprobs(
+    self,
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    target_token_ids: torch.Tensor,
+    *,
+    top_p: float = 1.0,
+    temperature: float = 1.0,
+    topk_token_ids: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    raise NotImplementedError(
+      "TorchTitanFFTTrainingWorker does not yet support top-p/temperature replay or top-K logprob gathering "
+      "(use default top_p=1.0, temperature=1.0 without top-K logprobs, or trainer_backend=pytorch)"
+    )
+
   # -- checkpoints -----------------------------------------------------------
 
   def save_state(self, model_id: str, state_path: str, include_optimizer: bool = False, kind: str = "state") -> dict[str, Any]:

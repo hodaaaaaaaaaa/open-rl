@@ -45,10 +45,15 @@ class LoraConfig(BaseModel):
   train_unembed: bool = False
 
 
+Dtype = Literal["float32", "bfloat16"]
+DTYPES: tuple[str, ...] = ("float32", "bfloat16")
+
+
 class FFTConfig(BaseModel):
   seed: int | None = None
   cpu_offload: bool = True
   weight_sync_strategy: str | None = None
+  master_dtype: Dtype | None = None
 
 
 FineTuningType = Literal["lora", "full"]
@@ -58,7 +63,8 @@ TRAINER_BACKENDS = ("pytorch", "automodel", "torchtitan")
 # Precision modes supported by the vLLM sampler:
 # - fp8: platform-appropriate FP8 (on TPU: vLLM-TPU online per-output-channel W8 +
 #   dynamic per-token A8 linear layers with BF16 KV cache/norms/lm_head;
-#   on GPU: blockwise FP8).
+#   on GPU: 128x128 blockwise W8 + 1x128 groupwise A8 linear layers, BF16 KV
+#   cache/norms, and unquantized BF16 lm_head accumulated in FP32).
 # - fp8_per_block, fp8_per_tensor: GPU-only FP8 quantization modes.
 SamplerDtype = Literal["float32", "bfloat16", "fp8", "fp8_per_block", "fp8_per_tensor"]
 SAMPLER_DTYPES: tuple[str, ...] = ("float32", "bfloat16", "fp8", "fp8_per_block", "fp8_per_tensor")
@@ -81,3 +87,15 @@ def check_sampler_dtype(fine_tuning_type: str, sampler_dtype: str, sampler_accel
     )
   if sampler_accel == "tpu" and sampler_dtype in GPU_ONLY_FP8_SAMPLER_DTYPES:
     raise ValueError(f"openrl.sampler_dtype={sampler_dtype} is GPU-only and not supported on TPU samplers; use openrl.sampler_dtype=fp8 on TPU")
+
+
+def check_master_dtype(fine_tuning_type: str, master_dtype: str) -> None:
+  """Raise ValueError unless master_dtype is supported for fine_tuning_type.
+  LoRA adapters already train in float32; full fine-tuning supports float32
+  master weights or bfloat16 (matching compute)."""
+  if master_dtype not in DTYPES:
+    raise ValueError(f"openrl.master_dtype must be one of {', '.join(DTYPES)}, got {master_dtype!r}")
+  if fine_tuning_type == "lora" and master_dtype != "float32":
+    raise ValueError(
+      f"openrl.master_dtype={master_dtype} is not supported with fine_tuning_type=lora (supported: float32): LoRA adapters train in float32"
+    )

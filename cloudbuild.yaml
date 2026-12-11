@@ -15,6 +15,7 @@ substitutions:
   _DOCKERFILE: '' # Path to the Dockerfile, relative to the repo root
   _TARGET: '' # Optional multi-stage build target (empty builds the final stage)
   _TAG: '' # Immutable tag for this build
+  _CONTEXT: '.' # Build context directory ('.' for Python images, 'scheduler/controller' for scheduler)
 
 options:
   # The CUDA server image needs both the CPU and the disk; the slim API server
@@ -51,4 +52,4 @@ steps:
       - --cache-from=type=registry,ref=${_IMAGE}:buildcache
       - --cache-to=type=registry,ref=${_IMAGE}:buildcache,mode=max
       - --push
-      - .
+      - ${_CONTEXT}

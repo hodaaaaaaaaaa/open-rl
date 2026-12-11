@@ -49,65 +49,38 @@ export PATH=$PATH:$HOME/.local/bin && make fmt
 *Note: Keep `import ...` statements at the module top-level where possible and verify lines stay within the 150-character limit to ensure CI checks pass under `ruff check`.*
 
 ### Running the Standard Unit Test Suite
-To run the standard unit test suite:
+To run the fast CPU unit test suite directly with `uv` and `pytest` (or via `make test`, which runs the same command):
 ```bash
-make test
+uv run --frozen --extra cpu --extra cluster --extra dev pytest
 ```
-*Note: This command runs package discovery inside the client/examples environment. Because the Makefile targets run `uv` under the hood, you must ensure that `uv` is in your `PATH` (typically installed at `~/.local/bin`). For example, prepend `export PATH=$PATH:$HOME/.local/bin` to your command.*
+Pass `-k <pattern>` or a file path to target a single test file (for example, `uv run --frozen --extra cpu --extra cluster --extra dev pytest tests/test_commands.py`).
+*Note: Ensure `uv` is in your `PATH` (typically `~/.local/bin`, e.g. `export PATH=$PATH:$HOME/.local/bin`).*
 
 ---
 
-## 3. Running End-to-End (E2E) GPU Integration Tests
+## 3. Running End-to-End (E2E) Cluster Tests
 
-E2E tests boot up a client harness and run actual SFT/RL training workflows against the Open-RL backend.
-
-### Option A: Running In-Cluster via Kubernetes (`Preferred`)
-When testing against a Kubernetes GPU cluster (e.g., GKE), the preferred and most reliable way to execute E2E integration benchmarks is using the `make cluster-e2e` target. This deploys an in-cluster client job (`open-rl-e2e-client`) that communicates directly with `open-rl-api-server-service:23500`:
+All cluster builds, isolated namespace deploys, port-forwarding, and E2E tests go through `tests/e2e/run.sh`, which runs the per-scenario pytest files under `tests/e2e/` (`test_sft.py`, `test_rl.py`, `test_gsm8k.py`, `test_textsql.py`, `test_multi_tenant.py`) backed by `tests/e2e/helpers.py`:
 
 ```bash
-make cluster-e2e IMAGE_TAG=$(cat VERSION 2>/dev/null || echo latest) \
-  E2E_SCENARIO=<scenario_name> \
-  E2E_ARGS="<optional_key_val_args>"
+./tests/e2e/run.sh status                                    # inspect target cluster and pods
+./tests/e2e/run.sh test --build --deploy --suite gpu         # fast dev loop (8s overlay rebuild + ~3m GPU suite in e2e-dev)
+./tests/e2e/run.sh test --suite gpu -- -k test_gsm8k_lora -s # re-run a single test with live output
+./tests/e2e/run.sh test --ci --suite gpu                     # mirror CI: fresh namespace, build, deploy, test, teardown
 ```
 
-**Examples:**
-* Run a 5-step `Qwen2.5-0.5B-Instruct` RL test:
-  ```bash
-  make cluster-e2e IMAGE_TAG=0.1.45 E2E_SCENARIO=fft-gsm8k-rl E2E_ARGS="base_model=Qwen/Qwen2.5-0.5B-Instruct steps=5"
-  ```
-* Run a 30-step `Qwen3-8B` RL benchmark with 192 batch size (`groups_per_batch=24 × group_size=8`):
-  ```bash
-  make cluster-e2e IMAGE_TAG=0.1.45 E2E_SCENARIO=fft-gsm8k-rl E2E_ARGS="base_model=Qwen/Qwen3-8B steps=30 group_size=8 groups_per_batch=24 max_tokens=512"
-  ```
-
-Before launching a new cluster run, always clean up any stale client jobs or previous dynamic worker pods:
+To target a different GCP project or GKE cluster in one command:
 ```bash
-kubectl delete job -l app=open-rl-e2e-client --ignore-not-found
-kubectl delete pods -l timeslice.io/group=trainers --ignore-not-found
-kubectl delete pods -l timeslice.io/group=samplers --ignore-not-found
+./tests/e2e/run.sh test --ci --suite gpu --project <proj> --cluster <gke> --zone <zone>
 ```
+
+Suites map directly to pytest markers: `gpu` (`-m "lora and not slow"` in parallel), `tpu` (5-step TPU GSM8K), `fft` (`-m "fft and not slow"`), `tpu-full` (TPU LoRA + FFT), and `full` (all scenarios including multi-tenant and text-to-SQL). To add any Tinker script as a new E2E test with custom OpenRL metadata tags (`trainer_backend`, `trainer_dtype`, `sampler_dtype`, `weight_sync`, `exclusive`, etc.), call `run_script(name, args, mode=..., **metadata)` from `tests/e2e/helpers.py`. When `pyproject.toml`/`uv.lock` are unchanged and no files under `src/` were deleted or renamed, `--build` uses `src/server/Dockerfile.overlay` (`COPY --link`) in under 10 seconds; otherwise it falls back to a full build. On failure, `run.sh` dumps `workloads`, `pods`, Warning events, and `api-server` / `orw-*` log tails before tearing down any `--ci` namespace, and leaves raw per-step `metrics.jsonl` logs under `/tmp/open-rl-e2e/`.
 
 ### Performance Before/After Comparison
 To check that a change does not slow OpenRL down, build images for the version without and with the change, then run `scripts/perf_compare.py`. It swaps the images on a cluster where OpenRL is already deployed, launches the job mix in `k8s/perf/workload.conf` (23 GSM8K GRPO jobs on 8 GPUs) for each version, and writes a report with total time, time to the first and last step, step time (sampling, training, weight sync) and peak GPU memory:
 ```bash
 make perf-compare PERF_BEFORE=api-server=<img>,worker=<img> PERF_AFTER=api-server=<img>,worker=<img>
 ```
-
-### Option B: Local Port-Forward Execution (`Alternative / Local Dev`)
-If running a client script on a local machine against a remote Kubernetes cluster, use port-forwarding:
-```bash
-pkill -9 -f port-forward 2>/dev/null; nohup sh -c 'while true; do kubectl port-forward svc/open-rl-api-server-service 23500:23500 >/dev/null 2>&1; sleep 1; done' >/dev/null 2>&1 &
-make test e2e <scenario_name> BASE_URL=http://127.0.0.1:23500
-```
-
-### Supported Scenarios:
-- **`tiny-lora`**: Minimal overfit test using LoRA (asserts that loss drops).
-- **`tiny-fft`**: Minimal overfit test using Full Fine-Tuning (*requires running `redis-server`*).
-- **`tiny-rl`**: Simple sample -> reward -> train policy update loop.
-- **`lora-textsql`**: A trimmed version of a real Reinforcement Learning recipe for Text-to-SQL.
-- **`fft-gsm8k`**: Full fine-tuning SFT training + vLLM evaluation on 100 math problems (*requires `redis-server`*).
-- **`fft-gsm8k-rl`**: Reinforcement Learning recipe for GSM8K math problems (supports `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3-8B`, etc.).
-- **`fft-gsm8k-x2`**: Runs two concurrent `fft-gsm8k` jobs sharing a single GPU via the Accelerator Time-Slicer.
 
 ---
 
@@ -166,7 +139,7 @@ make build-images push-images IMAGE_TAG=$(cat VERSION 2>/dev/null || echo latest
 > **Never Overwrite Tags or Rely on `Always` Pull Policies**: All dynamic worker pod templates intentionally employ `imagePullPolicy: IfNotPresent`. Re-pulling the massive 24GB image on every deployment takes upwards of 5+ minutes, which heavily throttles dev iterations. Consequently, if you rebuild an image without bumping the version, Kubernetes nodes will silently reuse the cached, stale local image. You **must always increment the tag** (e.g. `0.3.13` -> `0.3.14`) to guarantee a fresh layer download.
 
 ### Cleaning Up Stale Worker Pods & Background Tasks
-Aborting an E2E test harness (`make test e2e ...`) leaves background client tasks and active Kubernetes worker pods running. Always terminate stale client tasks and clean up worker pods cleanly by label before relaunching runs:
+Aborting an E2E test run (`./tests/e2e/run.sh test ...`) can leave active Kubernetes worker pods running. Clean up stale worker pods cleanly by label before relaunching runs:
 ```bash
 kubectl delete job -l app=open-rl-e2e-client --ignore-not-found
 kubectl delete pods -l timeslice.io/group=trainers --ignore-not-found
@@ -195,7 +168,7 @@ kubectl delete pods -l app=open-rl-accel-timeslicer --grace-period=0 --force
 ```
 
 ### Monitoring Live Training Progression inside API server Pod
-When a cluster benchmark job (`make cluster-e2e ...`) is running, live step-by-step metrics (`metrics.jsonl`) are written to shared NFS storage (`/mnt/shared/open-rl/runs/fft-gsm8k-rl/open-rl-tmp/...`). To inspect a clean progression table of live metrics (`Step | Accuracy | Reward | Sampling | Train Step | Save Delta | Total Step Time`) directly inside the API server pod:
+When a cluster benchmark job is running, live step-by-step metrics (`metrics.jsonl`) are written to `/tmp/open-rl-e2e/` locally (or shared NFS storage `/mnt/shared/open-rl/runs/...` for in-cluster jobs). To inspect a clean progression table of live metrics (`Step | Accuracy | Reward | Sampling | Train Step | Save Delta | Total Step Time`) directly inside the API server pod:
 ```bash
 kubectl exec deployment/open-rl-api-server -- python3 -c '
 import json, os

@@ -19,13 +19,13 @@ In contrast, **Full Parameter Fine-Tuning (FFT)** modifies 100% of the base mode
 Maintaining separate, dedicated GPU clusters for training and sampling leads to severe hardware underutilization:
 * While Samplers generate rollouts, expensive Trainer GPUs sit 100% idle.
 * While Trainers compute gradient steps, inference GPUs sit 100% idle.
-* Holding full 16-bit model parameters, 16-bit gradients, 32-bit AdamW momentum states (`exp_avg`, `exp_avg_sq`), and large KV caches simultaneously in VRAM exceeds single-GPU memory boundaries even for modest models (~4B+ parameters).
+* Holding full 16-bit model parameters, 16-bit gradients, 16-bit AdamW momentum states (`exp_avg`, `exp_avg_sq` — or 32-bit master weights and moments when `openrl.master_dtype=float32` is enabled), and large KV caches simultaneously in VRAM exceeds single-GPU memory boundaries even for modest models (~4B+ parameters).
 
 ### Anatomy of an RL Step & The Platoon Effect
 A **single RL step** represents one complete, closed-loop Reinforcement Learning iteration across four sequential phases:
 1. **Rollout Generation (`time/sampling`):** Worker acquires the Sampler GPU lock (`r8f5`), restores model weights in vLLM, and generates rollout trajectories (e.g., 192 completions across math prompts).
 2. **Reward Scoring (`time/do_group_rollout...`):** Host CPU scores completions against formatting/accuracy rules and computes group-relative advantages.
-3. **Policy Gradient Optimization (`time/train_step`):** Worker acquires the Trainer GPU lock (`tpdj`), reloads 16-bit weights/gradients and 32-bit AdamW momentum states from pinned CPU RAM into physical H100 VRAM (`wake_up`), runs FSDP forward/backward passes and AdamW updates, then offloads back to pinned CPU RAM (`sleep`) before releasing the GPU lock.
+3. **Policy Gradient Optimization (`time/train_step`):** Worker acquires the Trainer GPU lock (`tpdj`), reloads 16-bit weights/gradients and 16-bit AdamW momentum states (or 32-bit master weights and moments when `openrl.master_dtype=float32`) from pinned CPU RAM into physical H100 VRAM (`wake_up`), runs FSDP forward/backward passes and AdamW updates, then offloads back to pinned CPU RAM (`sleep`) before releasing the GPU lock.
 4. **Non-Blocking Checkpoint Saving (`time/save_checkpoint`):** Outside the GPU mutex lock, the worker serializes updated model shards from pinned CPU RAM (`_param_shadow`) to NFS shared storage in background parallel while the next job computes on the GPU.
 
 #### The Platoon Effect (Why FIFO Fails)
@@ -247,7 +247,7 @@ The architecture supports asynchronous evaluation rollouts occurring concurrentl
 To efficiently support diverse model architectures—ranging from compact sub-1B models to multi-billion parameter workloads—Open-RL couples workload profiling with intelligent Kubernetes pod placement driven by **Dynamic Resource Allocation (DRA)**.
 
 ### A. Workload Profiles Across Model Scales
-Resource requirements scale non-linearly with model parameter volume due to the additive overhead of 32-bit optimizer momentum buffers and pinned host RAM caching.
+Resource requirements scale non-linearly with model parameter volume due to the additive overhead of optimizer momentum buffers and pinned host RAM caching.
 
 | Model Class | Example Target | Hardware Placement Anchor | Active VRAM Footprint (Training) | Sleeping Host RAM Footprint (Pinned) | Pod Resource Requests / Limits |
 | :--- | :--- | :--- | :---: | :---: | :--- |
@@ -255,10 +255,10 @@ Resource requirements scale non-linearly with model parameter volume due to the 
 | **Slightly Bigger (4B+)** | Qwen 4B / GSM8K | Dual NVIDIA GPUs (`dra-2x` / `g2-standard-24`) | `~30.0 GiB` total (`~15 GiB` / GPU via FSDP) | `~22.5 GiB` | Req: `18Gi` RAM / `4` CPU<br/>Lim: **`80Gi` RAM** / `4` CPU |
 
 #### Architectural Sizing Calculation (Why `80Gi` Limit is Required)
-For a 4B parameter model training in 16-bit precision with AdamW:
-* **Model Parameters:** $4 \times 10^9 \times 2 \text{ bytes} \approx 7.5 \text{ GiB}$
-* **AdamW Momentum (`exp_avg`, `exp_avg_sq` in FP32):** $2 \times 4 \times 10^9 \times 4 \text{ bytes} \approx 15.0 \text{ GiB}$
-* **Total Pinned State per Job:** $7.5 + 15.0 = \mathbf{22.5 \text{ GiB}}$
+For a 4B parameter model training in default 16-bit precision (`bfloat16`) with AdamW:
+* **Model Parameters (BF16):** $4 \times 10^9 \times 2 \text{ bytes} \approx 7.5 \text{ GiB}$
+* **AdamW Momentum (`exp_avg`, `exp_avg_sq` in BF16):** $2 \times 4 \times 10^9 \times 2 \text{ bytes} \approx 15.0 \text{ GiB}$
+* **Total Pinned State per Job (default BF16):** $7.5 + 15.0 = \mathbf{22.5 \text{ GiB}}$ (opting into `openrl.master_dtype=float32` adds 8 B/param, or $\approx 30 \text{ GiB}$ on 4B, for FP32 master weights and 32-bit moments; see [FP32 Master Weights](../fft-master-weights.md))
 
 When two concurrent jobs (`job-a` and `job-b`) co-locate on a shared dual-GPU node (`86.8 GiB` physical RAM ceiling), two sleeping trainers occupy $2 \times 22.5 = 45.0 \text{ GiB}$ of host memory. Setting `requests.memory: 18Gi` allows Kubernetes scheduler placement, while setting `limits.memory: 80Gi` prevents cgroup kernel OOM kills during concurrent time-slice memory offloading.
 
@@ -292,19 +292,19 @@ The following environment variables govern multi-tenant GPU execution across API
 ### Reference E2E Invocation Commands
 To execute single-job FFT RL benchmark verification:
 ```bash
-make test e2e tiny-fft-rl TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 steps=10"
+STEPS=10 ./tests/e2e/run.sh test --suite fft -- -k test_rl_fft_delta
 ```
 To execute concurrent dual-job time-slicing verification:
 ```bash
-make test e2e tiny-fft-rl-x2 TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 steps=5"
+STEPS=5 ./tests/e2e/run.sh test --suite full -- -k test_gsm8k_concurrent_fft_x2
 ```
-To verify two concurrent jobs on different model families (each job must get its own tokenizer, names and workers):
+To verify two concurrent jobs on different model families (each job gets its own tokenizer, names, and workers):
 ```bash
-make test e2e tiny-fft-rl-x2-families TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 base_model=Qwen/Qwen3-0.6B second_base_model=google/gemma-4-e2b"
+MODEL=Qwen/Qwen3-0.6B SECOND_MODEL=google/gemma-4-e2b ./tests/e2e/run.sh test --suite full -- -k test_multi_family_lora
 ```
-To run two Text-to-SQL FFT RL experiments side by side, give each job its own overrides with `extra_a=` / `extra_b=` (layered over `extra=`); setting `model.base_model` in one of them switches that job's model and tokenizer:
+To run the full FFT suite against an isolated namespace:
 ```bash
-make test e2e fft-textsql-rl-x2 TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 steps=40 base_model=google/gemma-4-e2b extra_a='rl.learning_rate=1e-6' extra_b='rl.learning_rate=5e-6'"
+./tests/e2e/run.sh test --deploy --suite fft
 ```
 
 ---
